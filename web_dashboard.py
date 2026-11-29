@@ -2688,15 +2688,26 @@ def api_https_status():
     })
 
 
-def _web_unit_honours_listen() -> bool:
+_BIND_OPTION = re.compile(r"(?:^|\s)(?:--bind|-b)(?:[\s=]|$)")
+
+
+def _web_unit_honours_listen(unit: str = None) -> bool:
     """False if the installed service file pins --bind on gunicorn's command
-    line (releases before web_listen existed), which overrides the setting."""
-    unit = f"/etc/systemd/system/{branding.WEB_SERVICE}.service"
+    line (releases before web_listen existed), which overrides the setting.
+
+    Only the ExecStart command counts. The current unit's comments mention
+    --bind too, so searching the whole file would always say no.
+    """
+    unit = unit or f"/etc/systemd/system/{branding.WEB_SERVICE}.service"
     try:
         with open(unit) as f:
-            return "--bind" not in f.read()
+            text = f.read()
     except OSError:
         return False
+    # Join systemd's backslash-continued lines into one command line each
+    lines = text.replace("\\\n", " ").splitlines()
+    execs = [l.split("=", 1)[1] for l in lines if l.strip().startswith("ExecStart=")]
+    return bool(execs) and not any(_BIND_OPTION.search(cmd) for cmd in execs)
 
 
 _WEB_UNIT_HINT = ("This controller's service file still forces gunicorn onto "
