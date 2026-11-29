@@ -55,14 +55,69 @@ _packages_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "packag
 os.makedirs(_packages_dir, exist_ok=True)
 
 # ── Module-level init (required for gunicorn) ──────────────
-secure_config_permissions(_config_path)
-try:
-    _config      = load_config(_config_path)
-    _store       = ResultStore(_config.results_dir)
-    _tester      = PathTester(_config)
-    _annotations = AnnotationStore(os.path.join(_config.results_dir, "annotations.json"))
-    _secret = (_config.auth.session_secret or "").strip()
-    if _secret == SESSION_SECRET_PLACEHOLDER:
+# If config.yaml can't be loaded, _config stays None and the dashboard is
+# locked (see _require_config): every request gets a maintenance page or a
+# 503 until the file is fixed. Treating a missing config like "login turned
+# off" would hand anyone who can reach the dashboard an admin session.
+_config      = None
+_store       = None
+_tester      = None
+_annotations = None
+_init_error: Optional[str] = None   # safe summary of why loading failed
+_init_signature = None              # config.yaml's stat when it last failed
+_init_last_try  = 0.0
+_init_lock      = threading.Lock()
+_INIT_RETRY_SECONDS = 3
+_watcher_started    = False
+app.secret_key = secrets.token_hex(32)   # replaced once the config loads
+
+_KEY_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,40}")
+
+
+def _safe_init_error(exc: Exception) -> str:
+    """What went wrong, for the maintenance page: the error type and
+    position, or a missing setting's name. Never the message itself, since
+    PyYAML quotes the offending line, which could hold a secret."""
+    mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+    if mark is not None:
+        return f"{type(exc).__name__} at line {mark.line + 1}, column {mark.column + 1}"
+    if isinstance(exc, KeyError) and exc.args and isinstance(exc.args[0], str) \
+            and _KEY_NAME.fullmatch(exc.args[0]):
+        return f"missing setting '{exc.args[0]}'"
+    if isinstance(exc, OSError) and exc.errno is not None:
+        return f"{type(exc).__name__} ({os.strerror(exc.errno)})"
+    return type(exc).__name__
+
+
+def _config_signature():
+    try:
+        st = os.stat(_config_path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _init_from_config() -> bool:
+    """Load config.yaml and everything built from it. On failure, leave the
+    dashboard locked and log the full error for the controller's admin."""
+    global _config, _store, _tester, _annotations, _init_error, _init_signature
+    global _watcher_started
+    secure_config_permissions(_config_path)
+    signature = _config_signature()
+    try:
+        config      = load_config(_config_path)
+        store       = ResultStore(config.results_dir)
+        tester      = PathTester(config)
+        annotations = AnnotationStore(os.path.join(config.results_dir, "annotations.json"))
+    except Exception as exc:
+        _init_error, _init_signature = _safe_init_error(exc), signature
+        logging.getLogger(__name__).error(
+            "Configuration %s failed to load — the dashboard is locked until it's "
+            "fixed, and picks the fix up by itself: %s", _config_path, exc, exc_info=True)
+        return False
+
+    secret = (config.auth.session_secret or "").strip()
+    if secret == SESSION_SECRET_PLACEHOLDER:
         # The example config's value is public: anyone could sign a session
         # with it. A random one means logins don't survive a restart, which
         # is the lesser problem.
@@ -70,22 +125,90 @@ try:
             "auth.session_secret is still the example placeholder — ignoring it. "
             "Set a random value in config.yaml: python3 -c "
             "\"import secrets; print(secrets.token_hex(32))\"")
-        _secret = ""
-    app.secret_key = _secret or secrets.token_hex(32)
-except Exception as _init_err:
-    import traceback
-    print(f"FATAL: Failed to initialize — {_init_err}")
-    traceback.print_exc()
-    _config      = None
-    _store       = None
-    _tester      = None
-    _annotations = None
-    app.secret_key = secrets.token_hex(32)
+        secret = ""
+    app.secret_key = secret or secrets.token_hex(32)
+    _config, _store, _tester, _annotations = config, store, tester, annotations
+    _init_error = _init_signature = None
 
-# Timed debug logging (Config → Logging). Started here rather than in main so it
-# also runs under gunicorn.
-if _config:
-    debug_mode.start_watcher("dashboard", _config.log_dir)
+    # Timed debug logging (Config → Logging). Started here rather than in
+    # main so it also runs under gunicorn.
+    if not _watcher_started:
+        debug_mode.start_watcher("dashboard", _config.log_dir)
+        _watcher_started = True
+    return True
+
+
+def _retry_init() -> None:
+    """Try loading again once config.yaml has changed (content, owner or
+    mode), at most every few seconds."""
+    global _init_last_try
+    now = time.time()
+    if now - _init_last_try < _INIT_RETRY_SECONDS:
+        return
+    if not _init_lock.acquire(blocking=False):
+        return
+    try:
+        if _config is not None:
+            return
+        _init_last_try = now
+        if _config_signature() == _init_signature:
+            return
+        if _init_from_config():
+            logging.getLogger(__name__).warning(
+                "Configuration loaded — the dashboard is unlocked")
+            warm = globals().get("_warm_light_cache")
+            if warm:
+                threading.Thread(target=warm, daemon=True, name="warm-run-index").start()
+    finally:
+        _init_lock.release()
+
+
+_init_from_config()
+
+_MAINTENANCE_EXEMPT = ("/static/", "/branding/")
+_MAINTENANCE_API_ERROR = ("Configuration failed to load — the dashboard is locked "
+                          "until config/config.yaml is fixed on the controller")
+
+
+def _maintenance_response():
+    if request.path.startswith("/api/"):
+        return jsonify({"error": _MAINTENANCE_API_ERROR}), 503
+    esc = _html.escape
+    page = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(branding.PRODUCT)} — configuration error</title>
+<style>
+  body {{ background:#0b0d11; color:#d6dae1; font:14px/1.6 system-ui,sans-serif;
+         display:flex; min-height:100vh; align-items:center; justify-content:center; margin:0 }}
+  main {{ max-width:560px; padding:32px }}
+  h1 {{ font-size:18px; color:#f44336; margin:0 0 12px }}
+  code {{ background:#1a1e26; padding:1px 5px; border-radius:3px; font-size:13px }}
+  .err {{ color:#9aa3b0; font-family:monospace; font-size:12px }}
+</style></head>
+<body><main>
+  <h1>{esc(branding.PRODUCT)} can't load its configuration</h1>
+  <p>The dashboard is locked until <code>config/config.yaml</code> on the
+  controller is fixed.</p>
+  <p class="err">Error: {esc(_init_error or "unknown")}</p>
+  <p>On the controller, <code>sudo journalctl -u {esc(branding.WEB_SERVICE)} -n 50</code>
+  shows the full error. Once the file is fixed, reload this page. The
+  dashboard loads the fixed file without a restart.</p>
+</main></body></html>"""
+    return Response(page, status=503, mimetype="text/html",
+                    headers={"Cache-Control": "no-store", "Retry-After": "10"})
+
+
+@app.before_request
+def _require_config():
+    """Registered first, so it runs before every other check."""
+    if _config is not None:
+        return None
+    _retry_init()
+    if _config is not None or request.path.startswith(_MAINTENANCE_EXEMPT):
+        return None
+    return _maintenance_response()
+
 
 # ── Reverse proxy, client address and the session cookie ───
 # nginx (HTTPS) proxies to gunicorn on 127.0.0.1:8080 and passes the browser's
@@ -177,6 +300,10 @@ def _restart_service(name: str, timeout: int = 120):
         return f"didn't finish within {timeout}s"
     except OSError as exc:
         return str(exc)
+    if r.returncode == -15 and name == branding.WEB_SERVICE:
+        # Restarting the service this process runs in: systemd's SIGTERM to
+        # the service stops this sudo call too. That's the restart working.
+        return None
     if r.returncode != 0:
         detail = (r.stderr or r.stdout or "").strip().replace("\n", " ")[:300]
         return f"exit code {r.returncode}" + (f": {detail}" if detail else "")
@@ -210,7 +337,7 @@ _login_lock = threading.Lock()
 
 
 def _check_rate_limit(ip: str):
-    if not _config: return True, 0
+    if not _config: return False, _INIT_RETRY_SECONDS
     auth = _config.auth
     now  = time.time()
     with _login_lock:
@@ -271,7 +398,9 @@ def _path_matches(path: str, prefixes) -> bool:
 
 def _current_role():
     """Role of the logged-in session, or None if it must log in again."""
-    if not _config or not _config.auth.method:
+    if _config is None:
+        return None   # no config, no access (see _require_config)
+    if not _config.auth.method:
         return ROLE_ADMIN
     role = session.get("role")
     if role not in ROLES:
@@ -308,7 +437,9 @@ def login_required(f):
     from functools import wraps
     @wraps(f)
     def decorated(*args, **kwargs):
-        if not _config or not _config.auth.method:
+        if _config is None:
+            return _maintenance_response()
+        if not _config.auth.method:
             return f(*args, **kwargs)
         if session.get("authenticated") and (_session_expired() or _current_role() is None):
             session.clear()
@@ -2036,10 +2167,13 @@ def _restart_services_for_job(job_id: str, _log, done_msg: str) -> None:
     time.sleep(1)   # let open log streams send the lines above first
 
     err = _restart_service(web, timeout=150)
-    # Still here: a working restart would have stopped this process.
     if err:
         fail(f"the web service ({web})", err, web)
         return
+    # A working restart stops this process within moments (systemd's SIGTERM
+    # can end the sudo call above before that). Still here after that: the
+    # restart didn't reach this process.
+    time.sleep(5)
     _log.warning(f"  ⚠ systemd restarted {web}, but this dashboard process "
                  "wasn't stopped, so it isn't the one systemd runs. Restart it "
                  "yourself to load the new code.")
@@ -4024,7 +4158,9 @@ def api_results_clear():
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    if not _config or not _config.auth.method:
+    if _config is None:
+        return _maintenance_response()
+    if not _config.auth.method:
         session["authenticated"] = True
         session["username"] = "admin"
         session["role"] = ROLE_ADMIN
@@ -4173,7 +4309,7 @@ def _brand_head(theme: bool = True) -> str:
                  json.dumps(info).replace("<", "\\u003c") + ";</script>")
     # Account type: read-only sessions hide controls marked .admin-only. The
     # server enforces it regardless (see _enforce_role) — this is just UI.
-    if session.get("authenticated") or not (_config and _config.auth.method):
+    if session.get("authenticated") or (_config is not None and not _config.auth.method):
         user = {"username": session.get("username", ""), "role": _current_role() or ROLE_READONLY}
         parts.append("<style>.ls-readonly .admin-only{display:none!important}</style>")
         parts.append("<script>window.LS_USER=" +
