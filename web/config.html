@@ -962,6 +962,32 @@ select option{background:var(--bg)}
         </div>
       </div>
 
+      <!-- Plain HTTP on :8080 (controller.web_listen) -->
+      <div class="panel">
+        <div class="panel-header">
+          <span class="panel-title">Plain HTTP (port 8080)</span>
+        </div>
+        <div class="panel-body">
+          <p style="font-size:11px;color:var(--mt);margin-bottom:14px">
+            gunicorn serves the dashboard unencrypted on port 8080, next to nginx's HTTPS.
+            Turn it off once HTTPS works, so logins and session cookies never cross the
+            network in the clear. When it's off, gunicorn listens on 127.0.0.1 only and
+            nginx is the only way in.
+          </p>
+          <div class="form-row">
+            <label>Plain HTTP on :8080</label>
+            <select id="https-listen-select" disabled>
+              <option value="all">On: reachable from the network</option>
+              <option value="localhost">Off: this machine only (HTTPS required)</option>
+            </select>
+          </div>
+          <div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button class="btn btn-primary" id="https-listen-btn" onclick="applyPlainHttp()" disabled>Apply</button>
+            <span id="https-listen-status" style="font-size:11px;color:var(--mt)">Loading...</span>
+          </div>
+        </div>
+      </div>
+
       <!-- Generate Certificate -->
       <div class="panel">
         <div class="panel-header">
@@ -3182,6 +3208,7 @@ async function loadHTTPSStatus() {
       ['nginx',       d.nginx_running  ? '✓ running' : '✗ stopped',  d.nginx_running  ? 'gn' : 'rd'],
       ['nginx config', d.nginx_conf    ? '✓ present' : '✗ missing',  d.nginx_conf     ? 'gn' : 'mt'],
       ['Certificate',  d.cert_exists   ? '✓ present' : '✗ none',     d.cert_exists    ? 'gn' : 'mt'],
+      ['Plain HTTP :8080', ...plainHttpState(d)],
     ];
     let html = '<table style="width:100%;border-collapse:collapse;font-size:11px">';
     rows.forEach(([label, val, col]) => {
@@ -3218,7 +3245,9 @@ async function loadHTTPSStatus() {
     html += `<div style="margin-top:12px;padding:8px 10px;background:var(--surf3);
                          border-radius:4px;font-size:11px;font-family:monospace">`;
     html += `<div style="color:var(--mt);margin-bottom:4px">Access URLs:</div>`;
-    html += `<div style="color:var(--cy)">http://${location.hostname}:8080 &nbsp;(direct, always available)</div>`;
+    if (d.plain_http_open !== false) {
+      html += `<div style="color:var(--cy)">http://${location.hostname}:8080 &nbsp;(plain HTTP, unencrypted)</div>`;
+    }
     if (d.nginx_running && d.cert_exists) {
       html += `<div style="color:var(--gn)">https://${location.hostname} &nbsp;(HTTPS via nginx)</div>`;
     } else {
@@ -3226,6 +3255,7 @@ async function loadHTTPSStatus() {
     }
     html += '</div>';
     body.innerHTML = html;
+    renderPlainHttp(d);
 
     // Toggle button
     toggle.textContent = d.nginx_running ? 'Stop nginx' : 'Start nginx';
@@ -3243,13 +3273,112 @@ async function loadHTTPSStatus() {
   }
 }
 
+// Plain HTTP on :8080 (controller.web_listen). plain_http_open is what the
+// running service actually does (null if unknown); web_listen is the saved
+// setting, which applies when the web service restarts.
+function plainHttpState(d) {
+  const wantOpen = d.web_listen !== 'localhost';
+  const pending = d.plain_http_open !== null && d.plain_http_open !== wantOpen
+    ? ' — applies when the web service restarts' : '';
+  if (d.plain_http_open === false) return ['✓ off (localhost only)' + pending, 'gn'];
+  if (d.plain_http_open === true)  return ['on — unencrypted, open to the network' + pending, 'ye'];
+  return [(wantOpen ? 'on' : 'off') + ' (setting — current state unknown)', 'mt'];
+}
+
+// The setting can only be applied when it's safe to: turning plain HTTP off
+// needs a page loaded over HTTPS with nginx running, and any change needs a
+// service file that lets gunicorn.conf.py pick the address.
+let _httpsStatus = null;
+
+function plainHttpBlocker(d, listen) {
+  if (!d.web_unit_ok)
+    return "This controller's service file still forces :8080 open. Run "
+         + "<code>sudo ./install.sh --upgrade</code> from the release bundle to use this setting.";
+  if (listen === 'localhost' && !d.via_https)
+    return `Open this page over HTTPS to turn it off (<a href="https://${escHtml(location.hostname)}/config" `
+         + `style="color:var(--cy)">https://${escHtml(location.hostname)}</a>), so you're already `
+         + `on the address that keeps working.`;
+  if (listen === 'localhost' && !d.nginx_running)
+    return 'Start nginx first. HTTPS would be the only way in.';
+  return '';
+}
+
+function renderPlainHttp(d) {
+  _httpsStatus = d;
+  const sel = document.getElementById('https-listen-select');
+  if (!sel) return;
+  sel.value = d.web_listen === 'localhost' ? 'localhost' : 'all';
+  sel.disabled = !d.web_unit_ok;
+  sel.onchange = () => updatePlainHttpHint();
+  updatePlainHttpHint();
+}
+
+function updatePlainHttpHint() {
+  const d      = _httpsStatus;
+  const sel    = document.getElementById('https-listen-select');
+  const btn    = document.getElementById('https-listen-btn');
+  const status = document.getElementById('https-listen-status');
+  if (!d || !sel) return;
+  const chosen  = sel.value;
+  const blocker = plainHttpBlocker(d, chosen);
+  const [state] = plainHttpState(d);
+  status.style.color = blocker ? 'var(--ye)' : 'var(--mt)';
+  if (blocker) {
+    status.innerHTML = blocker;
+  } else if (chosen === d.web_listen) {
+    status.textContent = 'Currently: ' + state
+      + (chosen === 'localhost' ? '. Stopping nginx is blocked while this is off.' : '');
+  } else {
+    status.textContent = 'Apply restarts the web service.';
+  }
+  btn.disabled = !!blocker || chosen === d.web_listen;
+}
+
+async function applyPlainHttp() {
+  const listen = document.getElementById('https-listen-select').value;
+  if (listen === 'localhost' && !confirm(
+      'Turn off plain HTTP on port 8080?\n\nThe dashboard will only be reachable at '
+      + 'https://' + location.hostname + '. To undo it without the web UI, set '
+      + 'controller.web_listen: all in config.yaml and restart linkstate-web.')) return;
+  const sel    = document.getElementById('https-listen-select');
+  const btn    = document.getElementById('https-listen-btn');
+  const status = document.getElementById('https-listen-status');
+  btn.disabled = sel.disabled = true;
+  status.style.color = 'var(--cy)';
+  status.textContent = 'Saving...';
+  try {
+    const r = await fetch('/api/https/listen', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ listen }),
+    });
+    const res = await r.json().catch(() => ({}));
+    if (!r.ok || !res.ok) throw new Error(res.error || r.statusText);
+    if (res.restarting) {
+      status.textContent = 'Restarting the web service...';
+      await new Promise(ok => setTimeout(ok, 4000));
+      for (let i = 0; i < 30; i++) {   // wait for it to come back
+        try { const p = await fetch('/api/https/status'); if (p.ok) break; } catch (e) {}
+        await new Promise(ok => setTimeout(ok, 2000));
+      }
+    }
+    await loadHTTPSStatus();
+    toast(listen === 'localhost' ? 'Plain HTTP on :8080 is off' : 'Plain HTTP on :8080 is on', 'ok');
+  } catch (e) {
+    status.style.color = 'var(--rd)';
+    status.textContent = '✗ ' + e.message;
+    sel.disabled = false;
+    btn.disabled = false;
+  }
+}
+
 async function toggleNginx() {
   const toggle = document.getElementById('https-nginx-toggle');
   toggle.disabled = true;
   toggle.textContent = 'Working...';
   try {
     const endpoint = _nginxRunning ? '/api/https/nginx/stop' : '/api/https/nginx/start';
-    await apiFetch(endpoint, { method: 'POST' });
+    const res = await apiFetch(endpoint, { method: 'POST' });
+    if (res && res.ok === false && res.error) toast(res.error, 'err');
     await new Promise(r => setTimeout(r, 1000));
     await loadHTTPSStatus();
   } catch(e) {
@@ -3285,7 +3414,8 @@ async function generateCert() {
     });
     if (res.ok) {
       status.style.color = 'var(--gn)';
-      status.textContent = '✓ Certificate generated' + (res.nginx_ok ? ' and nginx reloaded' : ' (reload nginx manually)');
+      status.textContent = '✓ Certificate generated' + (res.nginx_ok ? ' and nginx reloaded'
+        : res.nginx_error ? ' — ' + res.nginx_error : ' (reload nginx manually)');
       await loadHTTPSStatus();
     } else {
       status.style.color = 'var(--rd)';
@@ -3316,7 +3446,8 @@ async function uploadCert() {
     const data = await res.json();
     if (data.ok) {
       status.style.color = 'var(--gn)';
-      status.textContent = '✓ Certificate uploaded' + (data.nginx_ok ? ' and nginx reloaded' : '');
+      status.textContent = '✓ Certificate uploaded' + (data.nginx_ok ? ' and nginx reloaded'
+        : data.nginx_error ? ' — ' + data.nginx_error : '');
       await loadHTTPSStatus();
     } else {
       status.style.color = 'var(--rd)';

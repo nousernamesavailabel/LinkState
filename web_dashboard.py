@@ -28,12 +28,15 @@ from dataclasses import replace, asdict
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional
 
-from flask import Flask, jsonify, send_from_directory, send_file, abort, request, Response, session, redirect, url_for, stream_with_context
+from flask import Flask, jsonify, send_from_directory, send_file, abort, request, Response, session, redirect, url_for, stream_with_context, has_request_context
+from flask.sessions import SecureCookieSessionInterface
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from core.config_loader import (load_config, agent_host_errors, parse_thresholds, THRESHOLD_DEFAULTS,
                                 parse_branding, Branding, ROLE_ADMIN, ROLE_READONLY, ROLES,
-                                RADIUS_ROLE_ATTRIBUTES, normalize_role, NO_SSH_TYPES)
+                                RADIUS_ROLE_ATTRIBUTES, normalize_role, NO_SSH_TYPES,
+                                save_config_file, secure_config_permissions,
+                                SESSION_SECRET_PLACEHOLDER, WEB_LISTEN_VALUES)
 from core.hostaddr import validate_host, resolve_all, is_ip, HostResolutionError
 from core.results import ResultStore, measured_rtt
 from core.path_tester import PathTester
@@ -52,12 +55,23 @@ _packages_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "packag
 os.makedirs(_packages_dir, exist_ok=True)
 
 # ── Module-level init (required for gunicorn) ──────────────
+secure_config_permissions(_config_path)
 try:
     _config      = load_config(_config_path)
     _store       = ResultStore(_config.results_dir)
     _tester      = PathTester(_config)
     _annotations = AnnotationStore(os.path.join(_config.results_dir, "annotations.json"))
-    app.secret_key = _config.auth.session_secret or secrets.token_hex(32)
+    _secret = (_config.auth.session_secret or "").strip()
+    if _secret == SESSION_SECRET_PLACEHOLDER:
+        # The example config's value is public: anyone could sign a session
+        # with it. A random one means logins don't survive a restart, which
+        # is the lesser problem.
+        logging.getLogger(__name__).error(
+            "auth.session_secret is still the example placeholder — ignoring it. "
+            "Set a random value in config.yaml: python3 -c "
+            "\"import secrets; print(secrets.token_hex(32))\"")
+        _secret = ""
+    app.secret_key = _secret or secrets.token_hex(32)
 except Exception as _init_err:
     import traceback
     print(f"FATAL: Failed to initialize — {_init_err}")
@@ -72,6 +86,69 @@ except Exception as _init_err:
 # also runs under gunicorn.
 if _config:
     debug_mode.start_watcher("dashboard", _config.log_dir)
+
+# ── Reverse proxy, client address and the session cookie ───
+# nginx (HTTPS) proxies to gunicorn on 127.0.0.1:8080 and passes the browser's
+# address in X-Real-IP and the scheme in X-Forwarded-Proto. Only those
+# requests may set them: with plain HTTP on :8080 open to the network, anyone
+# can send the same headers.
+_TRUSTED_PROXIES = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+
+
+def _from_proxy() -> bool:
+    return (request.remote_addr or "") in _TRUSTED_PROXIES
+
+
+def _client_ip() -> str:
+    """The browser's address: nginx's X-Real-IP for proxied requests, the
+    connection's own address otherwise."""
+    if _from_proxy():
+        forwarded = (request.headers.get("X-Real-IP") or "").strip()
+        if forwarded:
+            return forwarded
+    return request.remote_addr or ""
+
+
+def _via_https() -> bool:
+    return _from_proxy() and request.headers.get("X-Forwarded-Proto", "").lower() == "https"
+
+
+def _web_bind_hosts() -> List[str]:
+    """Addresses gunicorn is listening on (set by gunicorn.conf.py), or []
+    when unknown (flask dev server, or gunicorn without that file)."""
+    return [h for h in os.environ.get("LINKSTATE_WEB_BIND", "").split(",") if h]
+
+
+def _plain_http_open() -> Optional[bool]:
+    """Whether :8080 is reachable from the network: True, False, or None if
+    unknown."""
+    hosts = _web_bind_hosts()
+    if not hosts:
+        return None
+    return any(h not in _TRUSTED_PROXIES and h != "localhost" for h in hosts)
+
+
+class _SessionInterface(SecureCookieSessionInterface):
+    """Session cookie that is Secure whenever the browser came in over HTTPS.
+
+    HTTPS (through nginx) and plain HTTP on :8080 use different cookie
+    names. Browsers won't let an http:// page overwrite a Secure cookie of
+    the same name, so with one name, signing in over HTTPS would block
+    signing in on :8080 until that cookie expired.
+    """
+    def get_cookie_name(self, app):
+        if has_request_context() and _via_https():
+            return "ls_session"
+        return app.config["SESSION_COOKIE_NAME"]
+
+    def get_cookie_secure(self, app):
+        if _config and _config.auth.cookie_secure:
+            return True
+        return has_request_context() and _via_https()
+
+
+app.session_interface = _SessionInterface()
+
 
 # ── Debounced scheduler restart ────────────────────────────
 # Config saves/imports can happen in quick succession (e.g. editing
@@ -907,7 +984,7 @@ def api_speedtest_ping():
     """
     resp = jsonify({
         "t":         time.time(),
-        "client_ip": request.headers.get("X-Real-IP", request.remote_addr),
+        "client_ip": _client_ip(),
     })
     resp.headers["Cache-Control"] = "no-store"
     return resp
@@ -986,7 +1063,7 @@ def api_speedtest_mtu_probe():
     `ping` carries cap_net_raw on this host, so no sudo/root is needed
     to open the raw socket it requires.
     """
-    client_ip = request.headers.get("X-Real-IP", request.remote_addr)
+    client_ip = _client_ip()
     try:
         ipaddress.ip_address(client_ip)
     except ValueError:
@@ -1081,7 +1158,7 @@ def api_speedtest_history_add():
         grade = None
     entry = {
         "ts":                datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "client_ip":         request.headers.get("X-Real-IP", request.remote_addr),
+        "client_ip":         _client_ip(),
         "user":              session.get("username"),
         "ping_ms":           _num(body.get("ping_ms")),
         "jitter_ms":         _num(body.get("jitter_ms")),
@@ -1834,8 +1911,7 @@ def api_import_confirm():
             current["thresholds"] = thresholds
 
     # Write config
-    with open(_config_path, "w") as fh:
-        _yaml.dump(current, fh, default_flow_style=False, allow_unicode=True)
+    save_config_file(_config_path, current, sort_keys=True)
 
     # Apply SSH keys if requested
     if include.get("ssh_keys") and cache.get("has_keys"):
@@ -2604,7 +2680,84 @@ def api_https_status():
         "cert_exists":   os.path.exists(SSL_CERT),
         "nginx_conf":    os.path.exists(NGINX_CONF),
         "cert_info":     cert_info,
+        # Plain HTTP on :8080 — the saved setting, and what's actually in use
+        "web_listen":      _config.web_listen if _config else "all",
+        "plain_http_open": _plain_http_open(),
+        "web_unit_ok":     _web_unit_honours_listen(),
+        "via_https":       _via_https(),
     })
+
+
+def _web_unit_honours_listen() -> bool:
+    """False if the installed service file pins --bind on gunicorn's command
+    line (releases before web_listen existed), which overrides the setting."""
+    unit = f"/etc/systemd/system/{branding.WEB_SERVICE}.service"
+    try:
+        with open(unit) as f:
+            return "--bind" not in f.read()
+    except OSError:
+        return False
+
+
+_WEB_UNIT_HINT = ("This controller's service file still forces gunicorn onto "
+                  "0.0.0.0:8080. Run 'sudo ./install.sh --upgrade' from the "
+                  "extracted release bundle first, then try again.")
+
+
+@app.route("/api/https/listen", methods=["POST"])
+@login_required
+def api_https_listen():
+    """Turn plain HTTP on :8080 off (localhost only) or back on.
+
+    Turning it off is only allowed from a page loaded over HTTPS with nginx
+    running, so the admin is already using the way in that stays open.
+    """
+    global _config, _tester
+    import yaml
+    body   = request.get_json(silent=True) or {}
+    listen = str(body.get("listen") or "").strip().lower()
+    if listen not in WEB_LISTEN_VALUES:
+        return jsonify({"error": "listen must be one of " + ", ".join(WEB_LISTEN_VALUES)}), 400
+    if not _config:
+        return jsonify({"error": "Config not loaded"}), 503
+    if listen == "localhost":
+        if not _via_https():
+            return jsonify({"error": (
+                "Open the dashboard over HTTPS (https://" + request.host.split(":")[0] +
+                ") and turn plain HTTP off from there, so you're already on "
+                "the address that keeps working.")}), 400
+        if not _nginx_running():
+            return jsonify({"error": "nginx isn't running — HTTPS would be the only way in."}), 400
+    if not _web_unit_honours_listen():
+        return jsonify({"error": _WEB_UNIT_HINT}), 400
+
+    with open(_config_path, "r") as f:
+        raw = yaml.safe_load(f)
+    ctrl = raw.setdefault("controller", {})
+    if listen == "all":
+        ctrl.pop("web_listen", None)   # the default — keep config.yaml as before
+    else:
+        ctrl["web_listen"] = listen
+    save_config_file(_config_path, raw)
+    try:
+        _config = load_config(_config_path)
+        _tester = PathTester(_config)
+    except Exception as e:
+        return jsonify({"error": f"Config saved but reload failed: {e}"}), 500
+
+    want_open = listen == "all"
+    restart = _plain_http_open() is not want_open
+    if restart:
+        # After the response is sent: the restart ends this process.
+        def _later():
+            err = _restart_service(branding.WEB_SERVICE, timeout=150)
+            if err:
+                logging.getLogger(__name__).error(
+                    "Couldn't restart %s to apply web_listen=%s (%s). Run: "
+                    "sudo systemctl restart %s", branding.WEB_SERVICE, listen, err,
+                    branding.WEB_SERVICE)
+        threading.Timer(1.5, _later).start()
+    return jsonify({"ok": True, "web_listen": listen, "restarting": restart})
 
 
 @app.route("/api/https/generate", methods=["POST"])
@@ -2645,12 +2798,14 @@ def api_https_generate():
     os.chmod(SSL_KEY,  0o600)
     os.chmod(SSL_CERT, 0o644)
 
-    # Write nginx config if not present
-    _write_nginx_conf()
+    site_err = _nginx_site_error()
+    if site_err:
+        return jsonify({"ok": True, "cert_info": _cert_info(SSL_CERT),
+                        "nginx_ok": False, "nginx_error": site_err})
 
     # Reload nginx
     reload = subprocess.run(
-        ["sudo", "systemctl", "reload-or-restart", "nginx"],
+        ["sudo", "-n", "systemctl", "reload-or-restart", "nginx"],
         capture_output=True, text=True, timeout=15
     )
 
@@ -2693,9 +2848,12 @@ def api_https_upload():
     if r_cert.stdout.strip() != r_key.stdout.strip():
         return jsonify({"error": "Certificate and key do not match"}), 400
 
-    _write_nginx_conf()
+    site_err = _nginx_site_error()
+    if site_err:
+        return jsonify({"ok": True, "cert_info": _cert_info(SSL_CERT),
+                        "nginx_ok": False, "nginx_error": site_err})
     reload = subprocess.run(
-        ["sudo", "systemctl", "reload-or-restart", "nginx"],
+        ["sudo", "-n", "systemctl", "reload-or-restart", "nginx"],
         capture_output=True, text=True, timeout=15
     )
     return jsonify({
@@ -2709,10 +2867,12 @@ def api_https_upload():
 @login_required
 def api_https_nginx_start():
     import subprocess
-    _write_nginx_conf()
-    subprocess.run(["sudo", "systemctl", "enable", "nginx"],
+    site_err = _nginx_site_error()
+    if site_err:
+        return jsonify({"ok": False, "error": site_err})
+    subprocess.run(["sudo", "-n", "systemctl", "enable", "nginx"],
                    capture_output=True, timeout=10)
-    r = subprocess.run(["sudo", "systemctl", "restart", "nginx"],
+    r = subprocess.run(["sudo", "-n", "systemctl", "restart", "nginx"],
                        capture_output=True, text=True, timeout=15)
     return jsonify({"ok": r.returncode == 0, "output": r.stderr})
 
@@ -2721,65 +2881,26 @@ def api_https_nginx_start():
 @login_required
 def api_https_nginx_stop():
     import subprocess
-    r = subprocess.run(["sudo", "systemctl", "stop", "nginx"],
+    if (_config and _config.web_listen == "localhost") or _plain_http_open() is False:
+        return jsonify({"ok": False, "error": (
+            "Plain HTTP on :8080 is off, so stopping nginx would leave no way "
+            "into the dashboard. Turn plain HTTP back on first.")})
+    r = subprocess.run(["sudo", "-n", "systemctl", "stop", "nginx"],
                        capture_output=True, text=True, timeout=15)
     return jsonify({"ok": r.returncode == 0})
 
 
-def _write_nginx_conf():
-    """Write the nginx reverse proxy config using sudo tee (file is root-owned)."""
-    # Skip if already present — install.sh writes this during initial setup
+def _nginx_site_error() -> Optional[str]:
+    """None if the nginx site is in place, else what to do about it.
+
+    install.sh writes and enables the site. The dashboard used to write it
+    with 'sudo tee', but sudo rights to tee, ln and rm (any file, any
+    arguments) let the service user become root, so they're gone.
+    """
     if os.path.exists(NGINX_CONF):
-        return
-
-    conf = """server {
-    listen 80;
-    server_name _;
-    return 301 https://$host$request_uri;
-}
-
-server {
-    listen 443 ssl;
-    server_name _;
-
-    ssl_certificate     __SSL_CERT__;
-    ssl_certificate_key __SSL_KEY__;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-    ssl_ciphers         HIGH:!aNULL:!MD5;
-    ssl_session_cache   shared:SSL:10m;
-    ssl_session_timeout 10m;
-
-    client_max_body_size      100M;
-    proxy_buffering           off;
-    proxy_cache               off;
-    chunked_transfer_encoding on;
-
-    location / {
-        proxy_pass         http://127.0.0.1:8080;
-        proxy_http_version 1.1;
-        proxy_set_header   Host              $host;
-        proxy_set_header   X-Real-IP         $remote_addr;
-        proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header   X-Forwarded-Proto $scheme;
-        proxy_set_header   Connection        "";
-        proxy_read_timeout 300s;
-    }
-}
-""".replace("__SSL_CERT__", SSL_CERT).replace("__SSL_KEY__", SSL_KEY)
-    import subprocess
-    # Write via sudo tee since /etc/nginx is root-owned
-    proc = subprocess.run(
-        ["sudo", "tee", NGINX_CONF],
-        input=conf, capture_output=True, text=True
-    )
-    if proc.returncode != 0:
-        raise PermissionError(f"Could not write nginx config: {proc.stderr}")
-
-    link = f"/etc/nginx/sites-enabled/{branding.NGINX_SITE}"
-    if not os.path.exists(link):
-        subprocess.run(["sudo", "ln", "-sf", NGINX_CONF, link], capture_output=True)
-    subprocess.run(["sudo", "rm", "-f", "/etc/nginx/sites-enabled/default"],
-                   capture_output=True)
+        return None
+    return (f"The nginx site ({NGINX_CONF}) is missing. Run 'sudo ./install.sh "
+            f"--upgrade' from the extracted release bundle to set it up.")
 
 
 # ── Package management API ────────────────────────────────
@@ -3374,8 +3495,7 @@ def api_config_save():
 
         raw['auth'].update(incoming_auth)
 
-    with open(_config_path, 'w') as f:
-        yaml.dump(raw, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    save_config_file(_config_path, raw)
 
     try:
         _config = load_config(_config_path)
@@ -3449,8 +3569,7 @@ def api_local_users_add():
                                   'accounts" is the login method — no one could change '
                                   'settings any more. Add another admin first.'}), 400
 
-    with open(_config_path, 'w') as f:
-        yaml.dump(raw, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    save_config_file(_config_path, raw)
 
     try:
         _config = load_config(_config_path)
@@ -3486,8 +3605,7 @@ def api_local_users_delete(username):
 
     auth['local_users'] = remaining
 
-    with open(_config_path, 'w') as f:
-        yaml.dump(raw, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    save_config_file(_config_path, raw)
 
     try:
         _config = load_config(_config_path)
@@ -3905,7 +4023,7 @@ def login():
     brand = _config.branding
     must_ack = bool(brand.login_banner and brand.login_banner_ack)
     if request.method == "POST":
-        ip       = request.remote_addr
+        ip       = _client_ip()
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
         allowed, wait = _check_rate_limit(ip)

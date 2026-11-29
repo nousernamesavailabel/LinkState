@@ -16,6 +16,12 @@ if [[ -z "${LINKSTATE_APP_DIR:-}" && ! -d "${APP_DIR}" && -d /opt/nettest/snapsh
 fi
 SNAPSHOTS_DIR="${APP_DIR}/snapshots"
 
+# The service user owns ${APP_DIR} and can change anything in it, snapshots
+# included. Root restoring files there, or running the venv's pip, would let
+# that user become root, so both run as the service user.
+APP_USER="$(stat -c %U "${APP_DIR}" 2>/dev/null || echo root)"
+as_app() { runuser -u "${APP_USER}" -- "$@"; }
+
 # Service names on this host: LinkState's, or NetTest's on an install
 # upgraded through the web UI that hasn't been migrated yet
 SVC=linkstate
@@ -112,7 +118,7 @@ info "Stopping services..."
 systemctl stop "${SVC}" "${SVC}-web"
 
 info "Restoring code files from snapshot..."
-rsync -a \
+as_app rsync -a \
   --exclude "config/" \
   --exclude "logs/" \
   --exclude "results/" \
@@ -132,7 +138,7 @@ PIP_SRC=()
 if compgen -G "${APP_DIR}/vendor/wheels/*.whl" > /dev/null; then
   PIP_SRC=(--no-index --find-links "${APP_DIR}/vendor/wheels")
 fi
-"${APP_DIR}/venv/bin/pip" install "${PIP_SRC[@]}" -r "${REQ_FILE}" -q
+(cd "${APP_DIR}" && as_app "${APP_DIR}/venv/bin/pip" install "${PIP_SRC[@]}" -r "${REQ_FILE}" -q)
 ok "Dependencies synced"
 
 info "Starting services..."

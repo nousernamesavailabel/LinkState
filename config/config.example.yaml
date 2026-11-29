@@ -26,6 +26,12 @@ controller:
   # the extra output out of controller.log.
   log_level: INFO
 
+  # Plain HTTP on port 8080: "all" (default) serves the dashboard on every
+  # interface; "localhost" serves it to this machine only, so the network
+  # reaches it through nginx's HTTPS alone. Easiest to change under
+  # Config → HTTPS. Applies when linkstate-web restarts.
+  # web_listen: all
+
 
 # ── Authentication ─────────────────────────────────────────
 auth:
@@ -115,9 +121,9 @@ auth:
   # How long a locked-out IP must wait before trying again (seconds)
   login_lockout_seconds: 900
 
-  # Set to true if the dashboard is behind HTTPS.
-  # When true, session cookies are marked Secure and only sent over HTTPS.
-  # Leave false for HTTP-only deployments.
+  # Session cookies are always marked Secure for logins over HTTPS (nginx).
+  # Set to true to mark them Secure for plain HTTP on :8080 too, which
+  # stops logins there from working at all.
   cookie_secure: false
 
 

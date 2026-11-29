@@ -12,6 +12,8 @@ ExecStart=/opt/linkstate/venv/bin/python /opt/linkstate/main.py --config /opt/li
 Restart=always
 RestartSec=10
 Environment=PYTHONUNBUFFERED=1
+# Files it creates (logs, results) aren't readable by other users
+UMask=0027
 
 [Install]
 WantedBy=multi-user.target

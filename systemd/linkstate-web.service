@@ -8,17 +8,19 @@ Type=simple
 User=linkstate
 Group=linkstate
 WorkingDirectory=/opt/linkstate
+# Worker settings and the listen address (controller.web_listen in
+# config.yaml) come from gunicorn.conf.py. Don't add --bind here: it would
+# override that setting.
 ExecStart=/opt/linkstate/venv/bin/gunicorn \
-    --worker-class gevent \
-    --workers 1 \
-    --bind 0.0.0.0:8080 \
-    --timeout 300 \
+    --config /opt/linkstate/gunicorn.conf.py \
     --chdir /opt/linkstate \
     web_dashboard:app
 Restart=always
 RestartSec=10
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONPATH=/opt/linkstate
+# Files it creates (logs, results, keys) aren't readable by other users
+UMask=0027
 
 [Install]
 WantedBy=multi-user.target

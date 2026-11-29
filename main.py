@@ -25,7 +25,7 @@ import sys
 import time
 from dataclasses import asdict
 
-from core.config_loader import load_config
+from core.config_loader import load_config, secure_config_permissions
 from core.results import ResultStore, measured_rtt
 from core.scheduler import Scheduler
 
@@ -210,6 +210,7 @@ def main():
     setup_logging(config.log_level, config.log_dir)
     logger = logging.getLogger("main")
     logger.info(f"Controller starting — {config.name}")
+    secure_config_permissions(args.config)
 
     store = ResultStore(config.results_dir)
     scheduler = Scheduler(config, store)

@@ -28,6 +28,7 @@ from dataclasses import asdict
 from core.agent_packages import REQUIRED_TOOLS, debs_for_agent, os_release_id
 from core import iperf_service
 from core import branding
+from core.config_loader import save_config_file
 
 
 # ── Colour helpers for terminal output ────────────────────
@@ -327,9 +328,7 @@ def _drop_legacy_username(config_path: str, agent_id: str, new_user: str) -> Non
         for a in raw.get("agents") or []:
             if a.get("id") == agent_id and a.get("username") == branding.LEGACY_NAME:
                 del a["username"]
-                with open(config_path, "w") as f:
-                    yaml.dump(raw, f, default_flow_style=False,
-                              allow_unicode=True, sort_keys=False)
+                save_config_file(config_path, raw)
                 _ok(f"Agent now logs in as '{new_user}' "
                     f"(the old '{branding.LEGACY_NAME}' user is left on the agent)")
                 break
@@ -560,10 +559,12 @@ def onboard_agent(config_path: str,
 
         # ── Step 6: Sudoers ────────────────────────────────
         _step(6, TOTAL_STEPS, "Configuring sudoers...")
+        # Only what the controller runs with sudo on an agent: dpkg for
+        # Config → Packages pushes, and the iPerf3 service restarts below.
+        # The tests run iperf3, mtr, ping, traceroute, pkill and fuser as the
+        # user itself; sudo to those with any arguments amounted to root.
         sudoers_line = (
-            f"{linkstate_user} ALL=(ALL) NOPASSWD: "
-            f"/usr/bin/iperf3, /usr/bin/mtr, /usr/bin/pkill, /usr/bin/ping, "
-            f"/usr/bin/traceroute, /usr/bin/fuser, /usr/bin/dpkg"
+            f"{linkstate_user} ALL=(ALL) NOPASSWD: /usr/bin/dpkg"
         )
         # One entry per iPerf3 port — sudo(-rs) allows no wildcards in arguments
         for port in _iperf_ports(config):
@@ -668,9 +669,7 @@ def onboard_agent(config_path: str,
                 entry["host_test_ip"] = agent_test_ip
             raw["agents"].append(entry)
 
-            with open(config_path, "w") as f:
-                yaml.dump(raw, f, default_flow_style=False,
-                          allow_unicode=True, sort_keys=False)
+            save_config_file(config_path, raw)
 
             _ok(f"Agent '{agent_label}' added to config.yaml")
             _info("Restart the scheduler to pick up the new agent:")

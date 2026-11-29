@@ -6,6 +6,8 @@ for use throughout the controller.
 
 import logging
 import re
+import stat
+import tempfile
 import yaml
 import os
 from dataclasses import dataclass, field
@@ -421,6 +423,18 @@ class AuthConfig:
     cookie_secure: bool = False
 
 
+# Where gunicorn listens for plain HTTP on port 8080 (controller.web_listen).
+# "all" serves the dashboard on every interface; "localhost" leaves only nginx's
+# HTTPS reachable from the network. Read by gunicorn.conf.py at service start.
+WEB_LISTEN_VALUES = ("all", "localhost")
+WEB_BIND = {"all": "0.0.0.0", "localhost": "127.0.0.1"}
+WEB_PORT = 8080
+
+# The placeholder config.example.yaml ships with. Anyone can read it, so it
+# must never sign sessions.
+SESSION_SECRET_PLACEHOLDER = "replace-with-a-random-secret"
+
+
 @dataclass
 class ControllerConfig:
     name: str
@@ -436,6 +450,7 @@ class ControllerConfig:
     thresholds: Dict[str, Dict[str, float]] = field(
         default_factory=lambda: {k: dict(v) for k, v in THRESHOLD_DEFAULTS.items()})
     branding: Branding = field(default_factory=Branding)
+    web_listen: str = "all"
 
     def get_agent(self, agent_id: str) -> Optional[Agent]:
         return next((a for a in self.agents if a.id == agent_id), None)
@@ -620,6 +635,10 @@ def load_config(config_path: str = "config/config.yaml") -> ControllerConfig:
         logger.warning(f"config: {err} — using the default")
 
     ctrl = raw["controller"]
+    web_listen = normalize_web_listen(ctrl.get("web_listen"))
+    if ctrl.get("web_listen") not in (None, "", web_listen):
+        logger.warning("config: controller.web_listen must be one of "
+                       f"{', '.join(WEB_LISTEN_VALUES)} — using {web_listen}")
     return ControllerConfig(
         name=ctrl["name"],
         results_dir=ctrl["results_dir"],
@@ -633,4 +652,103 @@ def load_config(config_path: str = "config/config.yaml") -> ControllerConfig:
         auth=auth,
         thresholds=thresholds,
         branding=branding,
+        web_listen=web_listen,
     )
+
+
+# ── Web listen address ─────────────────────────────────────
+
+def normalize_web_listen(value) -> str:
+    value = str(value or "").strip().lower()
+    return value if value in WEB_LISTEN_VALUES else "all"
+
+
+def web_bind_address(config_path: str) -> str:
+    """host:port gunicorn should bind, from controller.web_listen.
+
+    Reads only that one key, so a config the full loader rejects still gets
+    an answer. A config that can't be read at all binds to localhost: the
+    dashboard stays reachable through nginx's HTTPS, and plain HTTP isn't
+    opened up by a broken file.
+    """
+    try:
+        with open(os.path.expanduser(config_path)) as f:
+            raw = yaml.safe_load(f) or {}
+        listen = normalize_web_listen((raw.get("controller") or {}).get("web_listen"))
+    except Exception as exc:
+        logger.error(f"config: can't read {config_path} ({exc}) — "
+                     f"serving plain HTTP on localhost only")
+        listen = "localhost"
+    return f"{WEB_BIND[listen]}:{WEB_PORT}"
+
+
+# ── Writing config.yaml ────────────────────────────────────
+# config.yaml holds the RADIUS shared secret, the session signing secret and
+# SSH passwords, so it must never be readable by other users on the host.
+
+CONFIG_FILE_MODE = 0o640
+
+
+def save_config_file(config_path: str, raw: dict, sort_keys: bool = False) -> None:
+    """Write config.yaml atomically with mode 0640.
+
+    The new content goes to a temporary file created with that mode in the
+    same directory, then replaces config.yaml in one step, so a crash can't
+    leave a half-written file and the mode doesn't depend on the umask or
+    on what the old file had.
+    """
+    config_path = os.path.expanduser(config_path)
+    text = yaml.dump(raw, default_flow_style=False, allow_unicode=True, sort_keys=sort_keys)
+    directory = os.path.dirname(os.path.abspath(config_path))
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".config.yaml.", dir=directory)
+    except OSError:
+        # Directory not writable (unusual) — fall back to rewriting in place.
+        with open(config_path, "w") as f:
+            f.write(text)
+        _chmod_quietly(config_path)
+        return
+    try:
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(f.fileno(), CONFIG_FILE_MODE)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, config_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _chmod_quietly(path: str) -> None:
+    try:
+        os.chmod(path, CONFIG_FILE_MODE)
+    except OSError as exc:
+        logger.warning(f"config: couldn't set {path} to mode 0640: {exc}")
+
+
+def secure_config_permissions(config_path: str) -> None:
+    """Make config.yaml unreadable by other users if it isn't already.
+
+    Run at startup, so an install whose file was left world-readable (by an
+    editor, a copy, or an older release) is fixed without anyone noticing.
+    """
+    config_path = os.path.expanduser(config_path)
+    try:
+        st = os.stat(config_path)
+    except OSError:
+        return
+    if st.st_mode & stat.S_IRWXO or st.st_mode & (stat.S_IWGRP | stat.S_IXGRP):
+        old = stat.S_IMODE(st.st_mode)
+        try:
+            os.chmod(config_path, CONFIG_FILE_MODE)
+            logger.warning(f"config: {config_path} was mode {old:04o} — set it to 0640, "
+                           "since it holds secrets. Consider changing the RADIUS shared "
+                           "secret and auth.session_secret if other users could log in here.")
+        except OSError as exc:
+            logger.error(f"config: {config_path} is mode {old:04o} and readable by other "
+                         f"users, but couldn't be changed ({exc}). Run: "
+                         f"sudo chmod 640 {config_path}")

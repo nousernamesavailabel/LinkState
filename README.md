@@ -30,14 +30,13 @@ No persistent daemon is required on agents beyond sshd.
 ## Quick Install (Recommended)
 
 `install.sh` sets up the venv, dependencies, `linkstate` service user, SSH
-key, systemd services, and (optionally) an nginx HTTPS reverse proxy in
-one pass. Run it from the extracted release bundle or a clone of this repo:
+key, systemd services, and an nginx HTTPS reverse proxy with a self-signed
+certificate in one pass. Run it from the extracted release bundle or a clone of this repo:
 
 ```bash
 sudo ./install.sh                 # fresh install
 sudo ./install.sh --upgrade       # upgrade code, keep config and keys
 sudo ./install.sh --show-key      # print the controller's SSH public key
-sudo ./install.sh --setup-https   # also configure nginx + self-signed TLS
 sudo ./install.sh --setup-local-user  # add a local dashboard login account
 ```
 
@@ -295,6 +294,68 @@ local password hashes and the SSH default password are never sent to the
 browser. The RADIUS secret field on the Auth page starts blank; leave it
 blank to keep the saved secret, or type a new one to replace it.
 
+### HTTPS and plain HTTP
+
+Every install sets up two ways into the dashboard:
+
+| Address | What serves it | Encrypted |
+|---|---|---|
+| `https://<controller>` | nginx on port 443 (port 80 redirects to it), proxying to gunicorn on `127.0.0.1:8080` | Yes |
+| `http://<controller>:8080` | gunicorn directly | No |
+
+`install.sh` writes the nginx site (`/etc/nginx/sites-available/linkstate`)
+and a self-signed certificate in `ssl/`. Replace the certificate under
+**Config → HTTPS**: generate a new self-signed one, or upload your own
+certificate and key (from an internal CA, for example). The dashboard can't
+create or edit the nginx site itself. If the site is missing, run
+`sudo ./install.sh --upgrade`.
+
+**Turning off plain HTTP.** Port 8080 is open to the network by default, so
+the dashboard works before HTTPS is set up. Logins and session cookies sent
+there cross the network unencrypted. Once HTTPS works, open the dashboard at
+`https://<controller>`, go to **Config → HTTPS** and set **Plain HTTP
+(port 8080)** to *Off*. The web service restarts and gunicorn listens on
+`127.0.0.1:8080` only, so nginx's HTTPS becomes the only way in. The setting
+is `controller.web_listen` in `config.yaml`:
+
+```yaml
+controller:
+  web_listen: localhost   # or: all (the default)
+```
+
+It's read by `gunicorn.conf.py` when `linkstate-web` starts. A
+`config.yaml` that can't be read binds to localhost, so a broken file never
+opens plain HTTP. Some safeguards prevent a lockout:
+
+- Plain HTTP can only be turned off from a page loaded over HTTPS, with
+  nginx running.
+- While it's off, **Stop nginx** on the HTTPS page is refused.
+- Service files from releases before this setting existed pass
+  `--bind 0.0.0.0:8080` to gunicorn, which overrides it. The HTTPS page says
+  so, and the option stays disabled until `sudo ./install.sh --upgrade`
+  installs the new `linkstate-web.service`.
+
+To turn plain HTTP back on without the web UI (if nginx is broken, say),
+run these on the controller:
+
+```bash
+sudo -u linkstate nano /opt/linkstate/config/config.yaml   # set controller.web_listen: all
+sudo systemctl restart linkstate-web
+```
+
+**Session cookies.** Logins over HTTPS get a `Secure` cookie, which browsers
+only send over HTTPS. It's named `ls_session`, separate from the `session`
+cookie used on :8080, so signing in one way never blocks the other.
+`auth.cookie_secure: true` makes the :8080 cookie `Secure` too, which in
+practice turns off logins over plain HTTP.
+
+**Client addresses.** nginx passes the browser's address in `X-Real-IP`
+and the scheme in `X-Forwarded-Proto`. The dashboard trusts those headers
+only on requests from `127.0.0.1` (nginx). On :8080 anyone could send
+them, so there the connection's own address is used. The address is used
+for the login rate limit, the speed test's MTU probe, and the client IP
+saved with each speed test run.
+
 
 ### Onboarding agents without internet
 
@@ -412,7 +473,9 @@ changes needed.
 `install.sh` installs and enables both units from `systemd/` automatically:
 
 - **`linkstate.service`** — the scheduler (`main.py`)
-- **`linkstate-web.service`** — the web dashboard, served via gunicorn (gevent workers) on port 8080
+- **`linkstate-web.service`** — the web dashboard, served via gunicorn (gevent workers) on port 8080.
+  Worker settings and the listen address are in `gunicorn.conf.py`. See
+  [HTTPS and plain HTTP](#https-and-plain-http) for turning off plain HTTP on 8080.
 
 ```bash
 sudo systemctl daemon-reload
@@ -421,5 +484,5 @@ sudo journalctl -u linkstate -f        # Follow scheduler logs
 sudo journalctl -u linkstate-web -f    # Follow web dashboard logs
 ```
 
-Run `sudo ./install.sh --setup-https` to put nginx in front of
-`linkstate-web` with a self-signed certificate.
+nginx runs in front of `linkstate-web` as the HTTPS proxy. `install.sh` sets
+it up, and its certificate is managed under **Config → HTTPS**.

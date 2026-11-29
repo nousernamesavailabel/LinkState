@@ -45,6 +45,7 @@ RELEASE_FILES=(
   web_dashboard.py
   tui.py
   onboard.py
+  gunicorn.conf.py
   core
   runners
   web

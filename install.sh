@@ -39,6 +39,42 @@ info() { echo -e "${CYAN}  ·${NC}  $*"; }
 warn() { echo -e "${YELLOW}  !${NC}  $*"; }
 sep()  { echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"; }
 
+# ── Running as the service user ────────────────────────────
+# The service user can change anything under ${APP_DIR}: the venv, the code,
+# and which paths there are symlinks. So root must neither run code from
+# there nor write, chmod or chown through paths there; either would let that
+# user become root. Those steps run as the service user via as_app.
+as_app() { runuser -u "${APP_USER}" -- "$@"; }
+
+# Temp files, removed however the script exits. STAGE_ROOT is root-owned
+# and 0711: the service user can reach the copies made in it but can't add
+# or swap entries.
+KEY_BACKUP_DIR=""
+STAGE_ROOT=""
+cleanup() {
+  [[ -n "${KEY_BACKUP_DIR}" ]] && rm -rf "${KEY_BACKUP_DIR}"
+  [[ -n "${STAGE_ROOT}" ]] && rm -rf "${STAGE_ROOT}"
+  return 0
+}
+trap cleanup EXIT
+
+# Print a path the service user can read with the contents of directory $1:
+# $1 itself if it can, else a copy it owns. Release bundles often sit in an
+# admin's home directory, which the service user can't enter. Called in
+# $(...), so STAGE_ROOT must already exist (it's made below the root check).
+app_readable_dir() {
+  local src="$1"
+  if as_app test -r "${src}" && as_app test -x "${src}"; then
+    printf '%s\n' "${src}"
+    return
+  fi
+  local dest
+  dest="$(mktemp -d "${STAGE_ROOT}/d-XXXXXX")"
+  cp -a "${src}/." "${dest}/"
+  chown -R "${APP_USER}:${APP_GROUP}" "${dest}"
+  printf '%s\n' "${dest}"
+}
+
 # ── Argument parsing ───────────────────────────────────────
 UPGRADE=false
 SHOW_KEY=false
@@ -127,8 +163,14 @@ if [[ "$SETUP_LOCAL_USER" == "true" ]]; then
 
   echo ""
   info "Hashing password and updating config..."
+  if [[ -L "${CONFIG_FILE}" ]]; then
+    echo "${CONFIG_FILE} is a symlink — refusing to change it. Replace it with the real file."
+    exit 1
+  fi
+  # So the service user (which runs the update below) can rewrite it
+  chown -h "${APP_USER}:${APP_GROUP}" "${CONFIG_FILE}"
   LINKSTATE_LU_USER="$LOCAL_USERNAME" LINKSTATE_LU_PASS="$LOCAL_PASSWORD" \
-    "${APP_DIR}/venv/bin/python3" - "$CONFIG_FILE" << 'PYEOF'
+    as_app "${APP_DIR}/venv/bin/python3" - "$CONFIG_FILE" << 'PYEOF'
 import os, sys
 import yaml
 from werkzeug.security import generate_password_hash
@@ -163,8 +205,7 @@ with open(config_path, "w") as f:
 print(f"auth.method is now: {auth['method']!r}")
 PYEOF
 
-  chown "${APP_USER}:${APP_GROUP}" "${CONFIG_FILE}"
-  chmod 0640 "${CONFIG_FILE}"
+  as_app chmod 0640 "${CONFIG_FILE}"
   ok "Local user '${LOCAL_USERNAME}' saved"
   echo ""
 
@@ -185,6 +226,8 @@ if [[ "${EUID}" -ne 0 ]]; then
   echo "Run as root: sudo ./install.sh"
   exit 1
 fi
+STAGE_ROOT="$(mktemp -d /tmp/linkstate-stage-XXXXXX)"
+chmod 0711 "${STAGE_ROOT}"
 
 # ── Migrate a NetTest install to LinkState ─────────────────
 # LinkState was formerly called NetTest. If this host has a NetTest
@@ -266,9 +309,12 @@ if [[ ! -e "${APP_DIR}" && -f "${LEGACY_APP_DIR}/version.txt" ]]; then
   ok "SSH key and certificate renamed (contents unchanged)"
 
   MIG_CONFIG="${APP_DIR}/config/config.yaml"
+  # As the service user (renamed above) when there is one — see as_app
+  MIG_AS=()
+  id -u "${APP_USER}" >/dev/null 2>&1 && MIG_AS=(runuser -u "${APP_USER}" --)
   if [[ -f "${MIG_CONFIG}" ]]; then
-    cp -p "${MIG_CONFIG}" "${MIG_CONFIG}.pre-linkstate"
-    "${APP_DIR}/venv/bin/python3" - "${MIG_CONFIG}" "${LEGACY_APP_DIR}" "${APP_DIR}" "${APP_USER}" << 'PYEOF'
+    "${MIG_AS[@]}" cp -p "${MIG_CONFIG}" "${MIG_CONFIG}.pre-linkstate"
+    "${MIG_AS[@]}" "${APP_DIR}/venv/bin/python3" - "${MIG_CONFIG}" "${LEGACY_APP_DIR}" "${APP_DIR}" "${APP_USER}" << 'PYEOF'
 import sys
 import yaml
 
@@ -531,14 +577,15 @@ if [[ "$UPGRADE" == "true" ]] && [[ -f "${APP_DIR}/version.txt" ]]; then
   SNAP_TS=$(date -u +"%Y%m%d-%H%M%S")
   SNAP_DIR="${APP_DIR}/snapshots/${SNAP_VER}-${SNAP_TS}"
   info "Snapshotting current version v${SNAP_VER}..."
-  mkdir -p "${SNAP_DIR}"
-  rsync -a     --exclude "config/"     --exclude "logs/"     --exclude "results/"     --exclude "packages/"     --exclude "snapshots/"     --exclude ".ssh/"     --exclude "ssl/"     --exclude "venv/"     "${APP_DIR}/" "${SNAP_DIR}/"
+  as_app mkdir -p "${SNAP_DIR}"
+  as_app rsync -a     --exclude "config/"     --exclude "logs/"     --exclude "results/"     --exclude "packages/"     --exclude "snapshots/"     --exclude ".ssh/"     --exclude "ssl/"     --exclude "venv/"     "${APP_DIR}/" "${SNAP_DIR}/" ||
+    warn "Snapshot may be incomplete — some files in ${APP_DIR} aren't readable by ${APP_USER}"
   ok "Snapshot saved: snapshots/${SNAP_VER}-${SNAP_TS}"
   # Keep only the 3 most recent snapshots
   SNAP_COUNT=$(ls -1 "${APP_DIR}/snapshots/" 2>/dev/null | wc -l)
   if [[ $SNAP_COUNT -gt 3 ]]; then
     ls -1t "${APP_DIR}/snapshots/" | tail -n +4 | while read old_snap; do
-      rm -rf "${APP_DIR}/snapshots/${old_snap}"
+      as_app rm -rf "${APP_DIR}/snapshots/${old_snap}"
       info "Removed old snapshot: ${old_snap}"
     done
   fi
@@ -547,14 +594,20 @@ fi
 # ── Sync code files ────────────────────────────────────────
 # Back up SSH key before sync in case it lives outside .ssh/
 if [[ "$UPGRADE" == "true" ]]; then
-  KEY_FILE_CONF=$(grep "key_file:" "${APP_DIR}/config/config.yaml" 2>/dev/null |                   awk '{print $2}' | tr -d '"' | sed "s|~|$HOME|g" | head -1)
+  # ~ is the service user's home, as the app expands it
+  APP_HOME="$(getent passwd "${APP_USER}" | cut -d: -f6)"
+  KEY_FILE_CONF=$(grep "key_file:" "${APP_DIR}/config/config.yaml" 2>/dev/null |                   awk '{print $2}' | tr -d '"' | sed "s|~|${APP_HOME}|g" | head -1)
   KEY_FILE_CONF="${KEY_FILE_CONF:-${APP_DIR}/.ssh/linkstate_key}"
   # Private (0700) and unpredictable, and removed however the script exits —
   # a failed step before the restore below must not leave a key copy in /tmp.
   KEY_BACKUP_DIR="$(mktemp -d /tmp/linkstate-key-backup-XXXXXX)"
-  trap 'rm -rf "${KEY_BACKUP_DIR}"' EXIT
+  # Read as the service user: key_file comes from config.yaml, which that
+  # user controls, so root reading it could copy out any file on the host.
   for kf in "${KEY_FILE_CONF}" "${KEY_FILE_CONF}.pub"; do
-    [[ -f "$kf" ]] && cp "$kf" "${KEY_BACKUP_DIR}/" && info "Backed up: $kf"
+    if as_app test -f "$kf" && as_app test -r "$kf"; then
+      as_app cat -- "$kf" > "${KEY_BACKUP_DIR}/$(basename "$kf")"
+      info "Backed up: $kf"
+    fi
   done
 fi
 
@@ -573,11 +626,15 @@ rsync -a \
   --exclude ".ssh/" \
   --exclude "vendor/" \
   "${SRC_DIR}/" "${APP_DIR}/"
+# Everything from here on that touches ${APP_DIR} runs as the service user,
+# so it must own the synced files.
+chown -R "${APP_USER}:${APP_GROUP}" "${APP_DIR}"
 # Keep the bundled wheels (not the .debs — those are only needed once) so
 # rollbacks and web-UI updates can reinstall Python packages offline.
 if [[ "$HAS_BUNDLED_WHEELS" == "true" ]]; then
-  mkdir -p "${APP_DIR}/vendor/wheels"
-  rsync -a --delete "${BUNDLED_WHEELS}/" "${APP_DIR}/vendor/wheels/"
+  APP_WHEELS_SRC="$(app_readable_dir "${BUNDLED_WHEELS}")"
+  as_app mkdir -p "${APP_DIR}/vendor/wheels"
+  as_app rsync -a --delete "${APP_WHEELS_SRC}/" "${APP_DIR}/vendor/wheels/"
 fi
 ok "Code files synced"
 
@@ -586,23 +643,25 @@ if [[ "$UPGRADE" == "true" ]] && [[ -d "${KEY_BACKUP_DIR:-}" ]]; then
   for kf in "${KEY_BACKUP_DIR}"/*; do
     [[ -f "$kf" ]] || continue
     DEST="${KEY_FILE_CONF%/*}/$(basename "$kf")"
-    if [[ ! -f "$DEST" ]]; then
-      mkdir -p "$(dirname "$DEST")"
-      cp "$kf" "$DEST"
-      [[ "$DEST" == *.pub ]] && chmod 644 "$DEST" || chmod 600 "$DEST"
+    if ! as_app test -e "$DEST"; then
+      as_app mkdir -p "$(dirname "$DEST")"
+      as_app sh -c 'umask 077; cat > "$1"' sh "$DEST" < "$kf"
+      if [[ "$DEST" == *.pub ]]; then as_app chmod 644 "$DEST"; else as_app chmod 600 "$DEST"; fi
       ok "Restored SSH key: $DEST"
     fi
   done
   rm -rf "${KEY_BACKUP_DIR}"
+  KEY_BACKUP_DIR=""
 fi
 
 # ── Create runtime directories ─────────────────────────────
-install -d -o "${APP_USER}" -g "${APP_GROUP}" \
+as_app mkdir -p \
   "${APP_DIR}/logs" \
   "${APP_DIR}/results" \
   "${APP_DIR}/packages" \
-  "${APP_DIR}/snapshots"
-install -d -m 755 /opt/linkstate/ssl
+  "${APP_DIR}/snapshots" \
+  "${APP_DIR}/ssl"
+as_app chmod 755 "${APP_DIR}/ssl"
 ok "Runtime directories ready"
 
 # ── Agent packages for air-gapped onboarding ───────────────
@@ -610,7 +669,8 @@ ok "Runtime directories ready"
 # release. Stage them so agents on the same release onboard offline with
 # nothing uploaded (packages/bundled/<os>-<version>/).
 if [[ "$HAS_BUNDLED_DEBS" == "true" ]]; then
-  if (cd "${APP_DIR}" && python3 -m core.agent_packages "${BUNDLED_DEBS}" "${APP_DIR}/packages"); then
+  APP_DEBS_SRC="$(app_readable_dir "${BUNDLED_DEBS}")"
+  if (cd "${APP_DIR}" && as_app python3 -m core.agent_packages "${APP_DEBS_SRC}" "${APP_DIR}/packages"); then
     ok "Agent packages staged for air-gapped onboarding"
   else
     warn "Couldn't stage bundled agent packages — upload them via Config → Packages instead"
@@ -619,14 +679,24 @@ fi
 
 # ── Config file ────────────────────────────────────────────
 if [[ ! -f "${APP_DIR}/config/config.yaml" ]]; then
-  cp "${APP_DIR}/config/config.example.yaml" \
+  as_app cp "${APP_DIR}/config/config.example.yaml" \
      "${APP_DIR}/config/config.yaml"
-  chown "${APP_USER}:${APP_GROUP}" "${APP_DIR}/config/config.yaml"
-  chmod 0640 "${APP_DIR}/config/config.yaml"
-  ok "Created config/config.yaml from example"
+  as_app chmod 0640 "${APP_DIR}/config/config.yaml"
+  # The example's session_secret is public — replace it with a random one,
+  # generated inside Python so it never shows up in a process list.
+  as_app python3 -I -c '
+import secrets, sys
+p = sys.argv[1]
+s = open(p).read().replace("replace-with-a-random-secret", secrets.token_hex(32), 1)
+open(p, "w").write(s)
+' "${APP_DIR}/config/config.yaml"
+  ok "Created config/config.yaml from example (with a random session_secret)"
   warn "Edit ${APP_DIR}/config/config.yaml before starting services"
 else
   info "Keeping existing config/config.yaml"
+  # It holds secrets — make sure other users on this host can't read it
+  as_app chmod 0640 "${APP_DIR}/config/config.yaml" ||
+    warn "Couldn't set ${APP_DIR}/config/config.yaml to mode 0640 — check its owner"
 fi
 
 # ── Python virtual environment ─────────────────────────────
@@ -639,8 +709,8 @@ REQ_FILE="${APP_DIR}/requirements.lock"
 
 install_python_deps() {
   if [[ "$ONLINE" != "false" ]]; then
-    "${APP_DIR}/venv/bin/pip" install --upgrade pip -q
-    "${APP_DIR}/venv/bin/pip" install -r "${REQ_FILE}" -q
+    (cd "${APP_DIR}" && as_app "${APP_DIR}/venv/bin/pip" install --upgrade pip -q)
+    (cd "${APP_DIR}" && as_app "${APP_DIR}/venv/bin/pip" install -r "${REQ_FILE}" -q)
     return
   fi
 
@@ -676,8 +746,10 @@ install_python_deps() {
   done
 
   info "Installing Python packages from ${WHEELS_DIR}..."
-  if ! "${APP_DIR}/venv/bin/pip" install --no-index --find-links "${WHEELS_DIR}" \
-       -r "${REQ_FILE}" -q; then
+  local wheels_src
+  wheels_src="$(app_readable_dir "${WHEELS_DIR}")"
+  if ! (cd "${APP_DIR}" && as_app "${APP_DIR}/venv/bin/pip" install --no-index \
+       --find-links "${wheels_src}" -r "${REQ_FILE}" -q); then
     warn "pip could not resolve every package from ${WHEELS_DIR}."
     warn "Add the missing .whl files and run this installer again."
     exit 1
@@ -687,7 +759,7 @@ install_python_deps() {
 info "Setting up Python virtual environment..."
 if [[ "$UPGRADE" == "true" ]]; then
   if [[ ! -d "${APP_DIR}/venv" ]]; then
-    python3 -m venv "${APP_DIR}/venv"
+    as_app python3 -m venv "${APP_DIR}/venv"
     install_python_deps
     ok "Python environment created"
   elif [[ "$HAS_BUNDLED_WHEELS" == "true" ]]; then
@@ -697,12 +769,12 @@ if [[ "$UPGRADE" == "true" ]]; then
     ok "Python environment synced to ${REQ_FILE##*/}"
   else
     # No bundled wheels — skip pip; run manually if dependencies changed:
-    #   sudo /opt/linkstate/venv/bin/pip install -r /opt/linkstate/requirements.txt
+    #   sudo -u linkstate /opt/linkstate/venv/bin/pip install -r /opt/linkstate/requirements.txt
     ok "Python environment unchanged (upgrade mode — skipping pip)"
   fi
 else
   # Fresh install: create venv and install deps
-  python3 -m venv "${APP_DIR}/venv"
+  as_app python3 -m venv "${APP_DIR}/venv"
   install_python_deps
   ok "Python environment ready"
 fi
@@ -710,27 +782,22 @@ fi
 # ── Fix ownership ──────────────────────────────────────────
 chown -R "${APP_USER}:${APP_GROUP}" "${APP_DIR}"
 # Keep .ssh permissions strict
-if [[ -d "${APP_DIR}/.ssh" ]]; then
-  chmod 700 "${APP_DIR}/.ssh"
-  chmod 600 "${APP_DIR}/.ssh/linkstate_key" 2>/dev/null || true
-  chmod 644 "${APP_DIR}/.ssh/linkstate_key.pub" 2>/dev/null || true
-fi
+as_app mkdir -p "${APP_DIR}/.ssh"
+as_app chmod 700 "${APP_DIR}/.ssh"
+as_app chmod 600 "${APP_DIR}/.ssh/linkstate_key" 2>/dev/null || true
+as_app chmod 644 "${APP_DIR}/.ssh/linkstate_key.pub" 2>/dev/null || true
 ok "Ownership and permissions set"
 
 # ── SSH key for agent access ───────────────────────────────
-mkdir -p "${APP_DIR}/.ssh"
-chown "${APP_USER}:${APP_GROUP}" "${APP_DIR}/.ssh"
-chmod 700 "${APP_DIR}/.ssh"
-
 if [[ ! -f "${KEY_FILE}" ]]; then
   info "Generating SSH key for agent access..."
-  sudo -u "${APP_USER}" ssh-keygen \
+  as_app ssh-keygen \
     -t ed25519 \
     -f "${KEY_FILE}" \
     -C "linkstate-controller" \
     -N ""
-  chmod 600 "${KEY_FILE}"
-  chmod 644 "${KEY_FILE}.pub"
+  as_app chmod 600 "${KEY_FILE}"
+  as_app chmod 644 "${KEY_FILE}.pub"
   ok "SSH key generated: ${KEY_FILE}"
 else
   info "SSH key already exists — keeping existing key"
@@ -738,7 +805,7 @@ else
 fi
 
 # ── iPerf3 ports the tests use (one linkstate-iperf3@ instance each) ─
-IPERF_PORTS=$(cd "${APP_DIR}" && "${APP_DIR}/venv/bin/python3" -c '
+IPERF_PORTS=$(cd "${APP_DIR}" && as_app "${APP_DIR}/venv/bin/python3" -c '
 from core.config_loader import load_config
 tp = load_config("config/config.yaml").test_params
 print(" ".join(str(p) for p in sorted({tp.throughput.iperf3_port, tp.jitter.iperf3_port})))
@@ -750,18 +817,27 @@ for p in ${IPERF_PORTS}; do
   IPERF_SUDO+=", /usr/bin/systemctl restart linkstate-iperf3@${p}.service"
 done
 
-# ── Allow linkstate user to restart scheduler without password ─
+# ── Allow linkstate user to restart its services without password ─
+# Exact commands only. Each entry pins its arguments, so none of them can
+# write files or run other programs as root. (Earlier releases also allowed
+# dpkg, tee, ln and rm with any arguments, which amounted to full root.)
 SUDOERS_FILE="/etc/sudoers.d/linkstate-restart"
-cat > "${SUDOERS_FILE}" << SUDOERS
-# Allow linkstate service user to restart the scheduler
-# (triggered automatically when config is saved from the web UI)
-# dpkg is needed for air-gapped agent package installation
-${APP_USER} ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart linkstate, /usr/bin/systemctl restart linkstate-web, /usr/bin/dpkg, /usr/bin/systemctl restart nginx, /usr/bin/systemctl reload nginx, /usr/bin/systemctl reload-or-restart nginx, /usr/bin/systemctl stop nginx, /usr/bin/systemctl enable nginx, /usr/bin/systemctl start nginx, /usr/bin/tee, /usr/bin/ln, /usr/bin/rm${IPERF_SUDO}
+SUDOERS_TMP="$(mktemp /tmp/linkstate-sudoers-XXXXXX)"
+cat > "${SUDOERS_TMP}" << SUDOERS
+# LinkState service user: restart its own services after config changes and
+# updates (web UI), and manage nginx from Config → HTTPS
+${APP_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart linkstate, /usr/bin/systemctl restart linkstate-web, /usr/bin/systemctl restart nginx, /usr/bin/systemctl reload nginx, /usr/bin/systemctl reload-or-restart nginx, /usr/bin/systemctl stop nginx, /usr/bin/systemctl enable nginx, /usr/bin/systemctl start nginx${IPERF_SUDO}
 SUDOERS
-chmod 440 "${SUDOERS_FILE}"
-visudo -c -f "${SUDOERS_FILE}" > /dev/null 2>&1 && \
-  ok "Sudoers entry for scheduler restart configured" || \
-  warn "Sudoers validation failed — check ${SUDOERS_FILE}"
+chmod 0440 "${SUDOERS_TMP}"
+# Validate before installing: a broken file in sudoers.d breaks sudo for
+# everyone on the host.
+if visudo -c -f "${SUDOERS_TMP}" > /dev/null 2>&1; then
+  install -o root -g root -m 0440 "${SUDOERS_TMP}" "${SUDOERS_FILE}"
+  ok "Sudoers entry for service restarts configured"
+else
+  warn "Sudoers entry failed validation — left ${SUDOERS_FILE} unchanged"
+fi
+rm -f "${SUDOERS_TMP}"
 
 # ── nginx reverse proxy setup ──────────────────────────────
 info "Configuring nginx reverse proxy..."
@@ -804,8 +880,9 @@ NGINXCONF
 ln -sf "${NGINX_CONF}" /etc/nginx/sites-enabled/linkstate
 rm -f /etc/nginx/sites-enabled/default
 
-# Generate self-signed cert if none exists
-if [[ ! -f /opt/linkstate/ssl/linkstate.crt ]]; then
+# Generate self-signed cert if none exists (as the service user — ssl/ is its
+# directory, and the dashboard replaces these files from Config → HTTPS)
+if [[ ! -f "${APP_DIR}/ssl/linkstate.crt" ]]; then
   SERVER_IP=$(hostname -I | awk '{print $1}')
   # Also cover the controller's hostname and FQDN, so the dashboard can be
   # reached by name without a certificate name mismatch.
@@ -816,15 +893,15 @@ if [[ ! -f /opt/linkstate/ssl/linkstate.crt ]]; then
       SAN="${SAN},DNS:${_n}"
     fi
   done
-  openssl req -x509 -nodes -newkey rsa:4096 \
-    -keyout /opt/linkstate/ssl/linkstate.key \
-    -out    /opt/linkstate/ssl/linkstate.crt \
+  (cd "${APP_DIR}" && as_app openssl req -x509 -nodes -newkey rsa:4096 \
+    -keyout "${APP_DIR}/ssl/linkstate.key" \
+    -out    "${APP_DIR}/ssl/linkstate.crt" \
     -days 3650 \
     -subj "/CN=${SERVER_IP}/O=LinkState" \
     -addext "subjectAltName=${SAN}" \
-    2>/dev/null
-  chmod 600 /opt/linkstate/ssl/linkstate.key
-  chmod 644 /opt/linkstate/ssl/linkstate.crt
+    2>/dev/null)
+  as_app chmod 600 "${APP_DIR}/ssl/linkstate.key"
+  as_app chmod 644 "${APP_DIR}/ssl/linkstate.crt"
   ok "Self-signed certificate generated for ${SAN}"
 else
   info "SSL certificate already exists — keeping existing cert"
@@ -840,11 +917,13 @@ fi
 
 # ── Systemd service files ──────────────────────────────────
 info "Installing systemd services..."
-install -m 0644 "${APP_DIR}/systemd/linkstate.service" \
+# From the release bundle, not ${APP_DIR}: systemd runs these as root, and the
+# service user can edit the copies in ${APP_DIR}.
+install -m 0644 "${SRC_DIR}/systemd/linkstate.service" \
   /etc/systemd/system/linkstate.service
-install -m 0644 "${APP_DIR}/systemd/linkstate-web.service" \
+install -m 0644 "${SRC_DIR}/systemd/linkstate-web.service" \
   /etc/systemd/system/linkstate-web.service
-install -m 0644 "${APP_DIR}/systemd/linkstate-iperf3@.service" \
+install -m 0644 "${SRC_DIR}/systemd/linkstate-iperf3@.service" \
   /etc/systemd/system/linkstate-iperf3@.service
 systemctl daemon-reload
 systemctl enable linkstate.service linkstate-web.service
@@ -894,8 +973,9 @@ if [[ "$UPGRADE" == "false" ]]; then
   echo "     sudo systemctl status linkstate linkstate-web"
   echo ""
   echo "  4. Open the dashboard:"
-  echo "     http://<this-server-ip>:8080    (direct, always available)"
   echo "     https://<this-server-ip>        (HTTPS via nginx)"
+  echo "     http://<this-server-ip>:8080    (plain HTTP — turn it off under"
+  echo "                                      Config → HTTPS once HTTPS works)"
   echo ""
   echo "     Note: HTTPS uses a self-signed certificate."
   echo "     Your browser will show a security warning — this is expected."
@@ -934,7 +1014,7 @@ fi
 echo "  Controller public key"
 echo "  (needed when onboarding agents):"
 echo ""
-cat "${KEY_FILE}.pub"
+as_app cat "${KEY_FILE}.pub"
 echo ""
 sep
 echo ""
