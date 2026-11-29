@@ -10,6 +10,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [2.3.6] - 2026-11-29
+
+### Fixed
+- **The Plain HTTP (port 8080) option under Config → HTTPS stayed disabled after upgrading to 2.3.5.** It said the service file still forced :8080 open even when it didn't. The check matched a comment in the new service file. It now reads only the service's start command.
+
+---
+
 ## [2.3.5] - 2026-11-29
 
 ### Security
