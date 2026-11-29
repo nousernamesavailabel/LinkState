@@ -10,6 +10,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [2.3.7] - 2026-11-29
+
+### Security
+- **A config.yaml that failed to load left the dashboard open to everyone as admin.** A YAML mistake, a missing section or an unreadable file made the dashboard behave as if login were turned off. It now locks instead: every page shows a maintenance notice and every API call returns 503 until the file is fixed. The notice gives the error type and line number. The full error is in `journalctl -u linkstate-web`, and the notice never shows the file's contents. Once the file is fixed, the next page load picks it up without a restart.
+
+### Fixed
+- Turning plain HTTP on or off under Config → HTTPS logged a false "Couldn't restart linkstate-web" error even though the restart worked.
+
+---
+
 ## [2.3.6] - 2026-11-29
 
 ### Fixed
