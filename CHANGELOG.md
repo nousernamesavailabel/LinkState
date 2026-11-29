@@ -10,6 +10,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [2.3.5] - 2026-11-29
+
+### Security
+- **The service user could become root.** Its sudoers entry allowed `dpkg`, `tee`, `ln` and `rm` with any arguments. It now allows only the exact `systemctl` commands the dashboard uses. The dashboard no longer writes the nginx site file itself; if the file is missing it says to run `sudo ./install.sh --upgrade`. Agents onboarded from now on get a narrower sudoers entry too (`dpkg` plus their iPerf3 service restarts).
+- **The installer and rollback script trusted files the service user controls.** They ran the venv's Python and pip as root, and wrote through paths in the app directory. Those steps now run as the service user, and the systemd units are installed from the release bundle.
+- **`config.yaml` could be readable by every user on the host.** It holds the RADIUS shared secret, the session signing secret and SSH passwords. Every save now writes it with mode 0640. The services fix a readable file at startup, and the installer sets the mode on every upgrade. New files the services create are no longer readable by other users. A fresh install gets a random `session_secret`, and the example placeholder is never used to sign sessions.
+- **Plain HTTP on port 8080 can be turned off.** The new **Plain HTTP (port 8080)** option under Config → HTTPS makes gunicorn listen on localhost only, leaving nginx's HTTPS as the only way in (`controller.web_listen: localhost`). It can only be turned off from a page loaded over HTTPS. While it's off, stopping nginx is refused.
+- **Logins over HTTPS get a Secure session cookie.** It's named `ls_session`, so HTTPS sessions start fresh once after the upgrade.
+- **Forwarded client addresses can no longer be faked on port 8080.** `X-Real-IP` and `X-Forwarded-Proto` are trusted only from nginx. The login rate limit now counts each browser separately, so one person's failed logins no longer lock everyone out of HTTPS.
+
+### Upgrading
+Upgrade with `sudo ./install.sh --upgrade` from the release bundle. A web update can't install the new sudoers entry or service files. The Plain HTTP option stays disabled until the installer has run.
+
+---
+
 ## [2.3.4] - 2026-11-27
 
 ### Fixed
