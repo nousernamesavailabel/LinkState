@@ -27,7 +27,12 @@ results/
 /install-packages/
 /linkstate-pkgs/
 /requirements/
-*.tar.gz
+
+# Release builds from make_release.sh: the tarballs and their unpacked
+# staging folders (nettest-v* are pre-rename builds)
+/linkstate-v*.tar.gz
+/nettest-v*.tar.gz
+/linkstate-release-*/
 
 # Local/private configuration
 config/config.yaml

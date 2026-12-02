@@ -110,7 +110,7 @@ If you'd rather not use `install.sh`, or you're setting up a dev environment:
 
 #### 1. Clone and install dependencies
 ```bash
-cd NetTest/          # the repository keeps its original name
+cd LinkState/
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
