@@ -109,6 +109,7 @@
                  border-radius: 6px; padding: 14px 16px; }
   .chart-title { font-size: 11px; font-weight: 700; text-transform: uppercase;
                  letter-spacing: .8px; color: var(--mt); margin-bottom: 12px; }
+  .chart-note  { font-weight: 400; text-transform: none; letter-spacing: 0; color: var(--mt); margin-left: 6px; }
   .chart-wrap  { position: relative; height: 120px; }
 
   /* ── Results table ── */
@@ -523,15 +524,23 @@
           </div>
         </div>
 
-        <!-- Charts 2x2 grid -->
+        <!-- Charts 2-column grid -->
         <div class="chart-grid">
           <div class="chart-panel">
             <div class="chart-title">Latency — RTT avg (ms)</div>
             <div class="chart-wrap"><canvas id="chart-latency" role="img" aria-label="Latency over time"></canvas></div>
           </div>
           <div class="chart-panel">
+            <div class="chart-title">Packet loss (%) <span class="chart-note">red bands: no measurement (100% loss or run failed)</span></div>
+            <div class="chart-wrap"><canvas id="chart-loss" role="img" aria-label="Packet loss over time"></canvas></div>
+          </div>
+          <div class="chart-panel">
             <div class="chart-title">Jitter (ms)</div>
             <div class="chart-wrap"><canvas id="chart-jitter" role="img" aria-label="Jitter over time"></canvas></div>
+          </div>
+          <div class="chart-panel">
+            <div class="chart-title">Bufferbloat Δ — idle vs loaded (ms)</div>
+            <div class="chart-wrap"><canvas id="chart-bb" role="img" aria-label="Bufferbloat delta over time"></canvas></div>
           </div>
           <div class="chart-panel">
             <div class="chart-title">Throughput RX (Mbps)</div>
@@ -540,10 +549,6 @@
           <div class="chart-panel">
             <div class="chart-title">Throughput TX (Mbps)</div>
             <div class="chart-wrap"><canvas id="chart-tput" role="img" aria-label="Throughput TX over time"></canvas></div>
-          </div>
-          <div class="chart-panel">
-            <div class="chart-title">Bufferbloat Δ — idle vs loaded (ms)</div>
-            <div class="chart-wrap"><canvas id="chart-bb" role="img" aria-label="Bufferbloat delta over time"></canvas></div>
           </div>
           <div class="chart-panel" id="chart-panel-tput-bidir">
             <div class="chart-title">Throughput Bidir — TX/RX (Mbps)</div>
@@ -1736,7 +1741,7 @@ async function exportPathSummary() {
     const summary = await api(`/api/summary?minutes=${currentMinutes}&path_id=${encodeURIComponent(currentPath)}`);
     const windowLabel = document.querySelector('.day-tab.active')?.textContent.trim() || `${currentMinutes}m`;
 
-    const chartIds = ['latency', 'jitter', 'tput-rx', 'tput', 'bb'];
+    const chartIds = ['latency', 'loss', 'jitter', 'bb', 'tput-rx', 'tput'];
     if (path.directions && path.directions.includes('bidir')) chartIds.push('tput-bidir');
 
     const chartSections = chartIds.map(id => {
@@ -1745,7 +1750,7 @@ async function exportPathSummary() {
       const panel = chart.canvas.closest('.chart-panel');
       if (panel && panel.style.display === 'none') return '';
       const titleEl = panel ? panel.querySelector('.chart-title') : null;
-      const title = titleEl ? titleEl.textContent : id;
+      const title = titleEl ? titleEl.firstChild.textContent.trim() : id;
       let img;
       try { img = chart.toBase64Image(); } catch (e) { return ''; }
       return `<div class="rpt-chart"><h3>${escapeHtml(title)}</h3><img src="${img}" alt="${escapeHtml(title)}"></div>`;
@@ -1938,8 +1943,15 @@ function updateStats(s) {
 
 // success only means the run reached both endpoints and attempted every test;
 // r.error lists the individual tests that failed.
+// A run whose latency test lost every probe is stored as success with no
+// error, but it measured nothing on the path, so it counts as failed.
+function totalLoss(r) {
+  const l = r && r.latency;
+  return !!l && (l.packets_received === 0 || (l.packet_loss_pct ?? 0) >= 100);
+}
+
 function runState(r) {
-  if (!r || !r.success) return 'fail';
+  if (!r || !r.success || totalLoss(r)) return 'fail';
   return r.error ? 'partial' : 'ok';
 }
 
@@ -1947,7 +1959,9 @@ function statusMark(r) {
   const st = runState(r);
   if (st === 'ok')      return '<span class="ok-dot" title="All tests passed">✓</span>';
   if (st === 'partial') return `<span class="warn-dot" title="${escapeHtml('Completed with errors: ' + r.error)}">⚠</span>`;
-  return `<span class="fail-dot" title="${escapeHtml(r?.error || 'Failed')}">✗</span>`;
+  const why = r?.success ? '100% packet loss: no replies from the destination' + (r.error ? ' | ' + r.error : '')
+                         : (r?.error || 'Failed');
+  return `<span class="fail-dot" title="${escapeHtml(why)}">✗</span>`;
 }
 
 function updateBadges() {
@@ -1967,7 +1981,7 @@ function updateBadges() {
     const st = runState(r);
     b.textContent = { ok: 'OK', partial: 'PARTIAL', fail: 'FAIL' }[st];
     b.className   = 'nav-badge ' + { ok: 'badge-ok', partial: 'badge-warn', fail: 'badge-crit' }[st];
-    b.title       = r.error || '';
+    b.title       = st === 'fail' && r.success ? '100% packet loss' : (r.error || '');
   });
 }
 
@@ -2152,14 +2166,82 @@ function initCharts() {
     },
   };
 
-  ['latency','tput','tput-rx','jitter','bb','tput-bidir'].forEach(id => {
+  ['latency','loss','tput','tput-rx','jitter','bb','tput-bidir'].forEach(id => {
     const ctx = document.getElementById(`chart-${id}`).getContext('2d');
-    charts[id] = new Chart(ctx, {
-      type: 'line',
-      data: { labels: [], datasets: [] },
-      options: JSON.parse(JSON.stringify(defaults)),
-    });
+    const options = JSON.parse(JSON.stringify(defaults));
+    // Real time axis (epoch ms, UTC labels): points from different days
+    // must not share a slot, and the axis spans the whole selected window
+    // so a stretch with no data shows as empty space.
+    options.scales.x.type = 'linear';
+    options.scales.x.ticks.callback = v => fmtAxisTime(v, currentMinutes);
+    options.scales.x.afterBuildTicks = scale => {
+      scale.ticks = timeTicks(scale.min, scale.max).map(value => ({ value }));
+    };
+    options.plugins.tooltip = { callbacks: {
+      title: items => items.length ? fmtFullTime(items[0].parsed.x) : '',
+      afterLabel: item => item.raw && item.raw.outage ? item.raw.outage : '',
+    }};
+    if (id === 'loss') options.scales.y.min = 0;
+    charts[id] = new Chart(ctx, { type: 'line', data: { datasets: [] }, options });
   });
+}
+
+// ── Time axis + outage bands ───────────────────────────────
+function fmtFullTime(ms) {
+  return new Date(ms).toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
+}
+function fmtAxisTime(ms, windowMinutes) {
+  const iso = new Date(ms).toISOString();
+  return windowMinutes > 1440 ? iso.slice(5, 10) + ' ' + iso.slice(11, 16) : iso.slice(11, 16);
+}
+// Ticks on round UTC boundaries, at most ~8 across the range.
+function timeTicks(min, max) {
+  const steps = [5, 15, 30, 60, 120, 180, 360, 720, 1440, 2880].map(m => m * 60000);
+  const step = steps.find(st => (max - min) / st <= 8) || steps[steps.length - 1];
+  const ticks = [];
+  for (let t = Math.ceil(min / step) * step; t <= max; t += step) ticks.push(t);
+  return ticks;
+}
+
+// Shades x-ranges where a path measured nothing (100% loss or a failed
+// run). Bands go in chart.$outageBands as [x0, x1] pairs in x-scale units.
+const outageBandsPlugin = {
+  id: 'outageBands',
+  beforeDatasetsDraw(chart) {
+    const bands = chart.$outageBands;
+    if (!bands || !bands.length) return;
+    const { ctx, chartArea: a, scales: { x } } = chart;
+    ctx.save();
+    ctx.fillStyle = 'rgba(239,68,68,0.18)';
+    for (const [x0, x1] of bands) {
+      let p0 = x.getPixelForValue(x0), p1 = x.getPixelForValue(x1);
+      if (p1 - p0 < 3) { const mid = (p0 + p1) / 2; p0 = mid - 1.5; p1 = mid + 1.5; }
+      p0 = Math.max(p0, a.left); p1 = Math.min(p1, a.right);
+      if (p1 > p0) ctx.fillRect(p0, a.top, p1 - p0, a.bottom - a.top);
+    }
+    ctx.restore();
+  },
+};
+Chart.register(outageBandsPlugin);
+
+// From a gaps=1 series: each run of consecutive outage points becomes one
+// band, from the first outage to the next run that measured something
+// (or to the last outage if none has yet).
+function outageBandsFrom(points) {
+  const bands = [];
+  let start = null, last = null;
+  for (const p of points) {
+    const x = Date.parse(p.ts);
+    if (p.outage) {
+      if (start === null) start = x;
+      last = x;
+    } else if (start !== null) {
+      bands.push([start, x]);
+      start = null;
+    }
+  }
+  if (start !== null) bands.push([start, last]);
+  return bands;
 }
 
 async function updateCharts() {
@@ -2200,22 +2282,29 @@ async function updateCharts() {
     const bidirPanel = document.getElementById('chart-panel-tput-bidir');
     if (bidirPanel) bidirPanel.style.display = hasBidir ? '' : 'none';
 
-    const pathParam = `&path_id=${currentPath}`;
+    const q = `?minutes=${minutes}&path_id=${encodeURIComponent(currentPath)}&gaps=1`;
     const fetches = [
-      api(`/api/timeseries/latency?minutes=${minutes}${pathParam}`),
-      api(`/api/timeseries/throughput?minutes=${minutes}${pathParam}`),
-      api(`/api/timeseries/throughput_rx?minutes=${minutes}${pathParam}`),
-      api(`/api/timeseries/jitter?minutes=${minutes}${pathParam}`),
-      api(`/api/timeseries/bufferbloat?minutes=${minutes}${pathParam}`),
+      api(`/api/timeseries/latency${q}`),
+      api(`/api/timeseries/loss${q}`),
+      api(`/api/timeseries/throughput${q}`),
+      api(`/api/timeseries/throughput_rx${q}`),
+      api(`/api/timeseries/jitter${q}`),
+      api(`/api/timeseries/bufferbloat${q}`),
     ];
-    if (hasBidir) fetches.push(api(`/api/timeseries/throughput_bidir?minutes=${minutes}${pathParam}`));
-    const [latData, tputData, tputRxData, jitterData, bbData, bidirData] = await Promise.all(fetches);
-    setChartData('latency',      latData,    '#06b6d4');
-    setChartData('tput',         tputData,   '#22c55e');
-    setChartData('tput-rx',      tputRxData, '#3b82f6');
-    setChartData('jitter',       jitterData, '#eab308');
-    setChartData('bb',           bbData,     '#ef4444');
-    if (hasBidir) setChartData('tput-bidir', bidirData, '#a855f7');
+    if (hasBidir) fetches.push(api(`/api/timeseries/throughput_bidir${q}`));
+    const [latData, lossData, tputData, tputRxData, jitterData, bbData, bidirData] = await Promise.all(fetches);
+    // The loss series has a point for every run, so it decides where the
+    // outage bands go on every chart.
+    const bands = outageBandsFrom(lossData[0]?.points || []);
+    const xMax = Date.now(), xMin = xMax - minutes * 60000;
+    const set = (id, data) => setChartData(id, data, bands, xMin, xMax);
+    set('latency',  latData);
+    set('loss',     lossData);
+    set('tput',     tputData);
+    set('tput-rx',  tputRxData);
+    set('jitter',   jitterData);
+    set('bb',       bbData);
+    if (hasBidir) set('tput-bidir', bidirData);
   }
 }
 
@@ -2231,7 +2320,7 @@ async function renderSparklines(minutes) {
 
   const [tsData, agentsList, winSummary] = await Promise.all([
     Promise.all(
-      paths.map(p => api(`/api/timeseries/latency?minutes=${minutes}&path_id=${p.id}`)
+      paths.map(p => api(`/api/timeseries/latency?minutes=${minutes}&path_id=${encodeURIComponent(p.id)}&gaps=1`)
         .then(d => ({ pid: p.id, points: d[0]?.points || [] }))
         .catch(() => ({ pid: p.id, points: [] }))
       )
@@ -2280,7 +2369,11 @@ async function renderSparklines(minutes) {
     const rxC   = health(rx,   T.tputWarn, T.tputCrit, false);
     const jitC  = health(jit,  T.jitWarn,  T.jitCrit);
     const bbC   = health(bb,   T.bbWarn,   T.bbCrit);
-    const lssC  = health(loss, T.lossWarn, T.lossCrit);
+    // Any run that lost every probe makes the cell red, even when the
+    // average over the window is low.
+    const lost  = s?.lost_runs || 0;
+    const lssC  = lost ? 'c-red' : health(loss, T.lossWarn, T.lossCrit);
+    const lssTip = lost ? `${lost} run${lost === 1 ? '' : 's'} with 100% packet loss in this period` : '';
 
     const mtuVal = m ? m.effective_mtu_bytes : null;
     const mtuHtml = !mtuVal ? '—'
@@ -2319,7 +2412,7 @@ async function renderSparklines(minutes) {
           <div class="spark-cell spark-val ${rxC}">${fmt(rx)}</div>
           <div class="spark-cell spark-val ${jitC}">${fmt(jit,'ms',2)}</div>
           <div class="spark-cell spark-val ${bbC}">${bb != null ? (bb >= 0 ? '+' : '')+fmt(bb,'ms') : '—'}</div>
-          <div class="spark-cell spark-val ${lssC}">${fmt(loss,'%')}</div>
+          <div class="spark-cell spark-val ${lssC}" title="${lssTip}">${fmt(loss,'%')}${lost ? ' ⚠' : ''}</div>
           <div class="spark-cell spark-val">${mtuHtml}</div>
           <div class="spark-cell spark-val">${statusIcon}</div>
         </div>
@@ -2328,10 +2421,14 @@ async function renderSparklines(minutes) {
     `;
     grid.appendChild(rowWrapper);
 
-    // Draw main sparkline
-    const values = pts.slice(-20).map(pt => pt.value);
-    const yMin = values.length ? Math.min(...values) * 0.95 : 0;
-    const yMax = values.length ? Math.max(...values) * 1.05 : 1;
+    // Draw main sparkline — the last 20 runs. Runs that measured nothing
+    // are null (a break in the line) and get a red band.
+    const recent = pts.slice(-20);
+    const values = recent.map(pt => pt.value);
+    const measuredVals = values.filter(v => v != null);
+    const yMin = measuredVals.length ? Math.min(...measuredVals) * 0.95 : 0;
+    const yMax = measuredVals.length ? Math.max(...measuredVals) * 1.05 : 1;
+    const sparkBands = recent.flatMap((pt, i) => pt.outage ? [[i - 0.5, i + 0.5]] : []);
 
     requestAnimationFrame(() => {
       const canvas = document.getElementById(canvasId);
@@ -2341,17 +2438,23 @@ async function renderSparklines(minutes) {
       const colour = cssColour(latC);
       _sparkCharts[canvasId] = new Chart(canvas.getContext('2d'), {
         type: 'line',
-        data: { labels: values.map(()=>''), datasets: [{
-          data: values, borderColor: colour, borderWidth: 1.5,
-          pointRadius: 0, tension: 0.3,
-          fill: { target: 'origin', above: colour + '18' }, spanGaps: true,
+        data: { datasets: [{
+          data: values.map((v, i) => ({ x: i, y: v })), borderColor: colour, borderWidth: 1.5,
+          // A run with outages on both sides has no line segment, so draw it as a dot.
+          pointRadius: ctx => values[ctx.dataIndex] != null && values[ctx.dataIndex - 1] == null
+                              && values[ctx.dataIndex + 1] == null ? 1.5 : 0,
+          pointBackgroundColor: colour, pointBorderColor: colour, tension: 0.3,
+          fill: { target: 'origin', above: colour + '18' }, spanGaps: false,
         }]},
         options: {
           responsive: true, maintainAspectRatio: false, animation: false,
           plugins: { legend: { display: false }, tooltip: { enabled: false } },
-          scales: { x: { display: false }, y: { display: false, min: yMin, max: yMax } },
+          scales: { x: { type: 'linear', display: false, min: -0.5, max: values.length - 0.5 },
+                    y: { display: false, min: yMin, max: yMax } },
         }
       });
+      _sparkCharts[canvasId].$outageBands = sparkBands;
+      _sparkCharts[canvasId].draw();
     });
 
     // Build hop rows, restore expanded state if was open before re-render
@@ -2448,37 +2551,26 @@ function selectPathById(pid) {
   if (navItem) selectPath(pid, navItem);
 }
 
-function setChartData(chartId, seriesArray, fallbackColour) {
+// Series come from /api/timeseries with gaps=1: a point with value null
+// marks a run that measured nothing, and breaks the line there (spanGaps
+// off) instead of drawing straight across the outage.
+function setChartData(chartId, seriesArray, bands, xMin, xMax) {
   const chart = charts[chartId];
-  if (!seriesArray.length) {
-    chart.data.labels   = [];
-    chart.data.datasets = [];
-    chart.update('none');
-    return;
-  }
-
-  // Build a merged time-axis from all series
-  const allTs = [...new Set(
-    seriesArray.flatMap(s => s.points.map(p => p.ts.slice(11,19)))
-  )].sort();
-
-  const datasets = seriesArray.map((s, i) => {
-    const ptMap = {};
-    s.points.forEach(p => { ptMap[p.ts.slice(11,19)] = p.value; });
-    return {
-      label: s.label,
-      data:  allTs.map(t => ptMap[t] ?? null),
-      borderColor: CHART_COLOURS[i % CHART_COLOURS.length],
-      borderWidth: 1.5,
-      pointRadius: 2,
-      tension: 0.3,
-      spanGaps: true,
-      fill: false,
-    };
-  });
-
-  chart.data.labels   = allTs;
-  chart.data.datasets = datasets;
+  chart.$outageBands = bands || [];
+  chart.options.scales.x.min = xMin;
+  chart.options.scales.x.max = xMax;
+  chart.data.datasets = seriesArray.map((s, i) => ({
+    label: s.label,
+    data:  s.points.map(p => ({ x: Date.parse(p.ts), y: p.value, outage: p.outage })),
+    borderColor: CHART_COLOURS[i % CHART_COLOURS.length],
+    borderWidth: 1.5,
+    pointRadius: ctx => ctx.raw && ctx.raw.outage ? 3 : 2,
+    pointBackgroundColor: ctx => ctx.raw && ctx.raw.outage ? '#ef4444' : CHART_COLOURS[i % CHART_COLOURS.length],
+    pointBorderColor:     ctx => ctx.raw && ctx.raw.outage ? '#ef4444' : CHART_COLOURS[i % CHART_COLOURS.length],
+    tension: 0.3,
+    spanGaps: false,
+    fill: false,
+  }));
   chart.update('none');
 }
 

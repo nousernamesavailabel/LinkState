@@ -610,18 +610,39 @@ def _throughput_entries(record: dict) -> List[dict]:
     return t if isinstance(t, list) else [t]
 
 
+def _total_loss(record: dict) -> bool:
+    """True if the run's latency test got no replies at all (100% loss).
+    Such a run is stored with success=True and no error, but it measured
+    nothing on the path, so it counts as failed rather than successful."""
+    l = record.get("latency")
+    return bool(l) and (l.get("packets_received") == 0
+                        or (l.get("packet_loss_pct") or 0) >= 100)
+
+
+def _outage_reason(record: dict) -> Optional[str]:
+    """Why a run measured nothing on its path (the run failed outright, or
+    every probe was lost), or None if it measured something."""
+    if not record.get("success"):
+        return "Run failed: " + (record.get("error") or "unknown error")
+    if _total_loss(record):
+        return "100% packet loss: no replies from the destination"
+    return None
+
+
 def _summarise(records: List[dict]) -> dict:
     if not records:
         return {
             "total_runs": 0, "successful": 0, "partial": 0, "failed": 0,
             "avg_latency_ms": None, "avg_throughput_mbps": None,
-            "avg_jitter_ms": None, "avg_loss_pct": None,
+            "avg_jitter_ms": None, "avg_loss_pct": None, "lost_runs": 0,
         }
 
     # A run with success=True can still have failed tests (listed in its
-    # error) — count those as partial, not successful.
-    successful  = [r for r in records if r.get("success") and not r.get("error")]
-    partial     = [r for r in records if r.get("success") and r.get("error")]
+    # error) — count those as partial, not successful. A run whose latency
+    # test lost every probe measured nothing, so it counts as failed.
+    measured    = [r for r in records if r.get("success") and not _total_loss(r)]
+    successful  = [r for r in measured if not r.get("error")]
+    partial     = [r for r in measured if r.get("error")]
     # Runs with 100% loss have no RTT (None, or 0 in older records) — skip them.
     lat_vals    = [v for r in records if (v := measured_rtt(r.get("latency"))) is not None]
     # A record can hold multiple throughput entries (one per direction run:
@@ -650,6 +671,7 @@ def _summarise(records: List[dict]) -> dict:
         "avg_throughput_rx_mbps": avg(rx_vals),
         "avg_jitter_ms":       avg(jitter_vals),
         "avg_loss_pct":        avg(loss_vals),
+        "lost_runs":           sum(1 for r in records if r.get("success") and _total_loss(r)),
         "last_run":            records[-1]["timestamp_utc"] if records else None,
     }
 
@@ -720,6 +742,7 @@ def api_summary_by_path():
             "avg_rx_mbps":     s["avg_throughput_rx_mbps"],
             "avg_jitter_ms":   s["avg_jitter_ms"],
             "avg_loss_pct":    s["avg_loss_pct"],
+            "lost_runs":       s["lost_runs"],
             "avg_bufferbloat_ms": avg(bb_vals),
             "mtu":             mtu_agg(mtus),
             "segments": [
@@ -778,13 +801,24 @@ def api_results_latest():
 def api_timeseries(metric: str):
     minutes = int(request.args.get("minutes", 1440))
     path_id = request.args.get("path_id")
+    # gaps=1: also return a point for each run that measured nothing on the
+    # path (failed, or 100% loss) — value None with an "outage" reason, so
+    # charts break the line there instead of joining across the outage. On
+    # the loss metric those runs are plotted as 100%.
+    gaps    = request.args.get("gaps") == "1"
     records = _load_records(minutes, path_id)
 
     series_by_path = {}
+
+    def add_point(sid, label, point):
+        series_by_path.setdefault(sid, {"path_id": sid, "label": label, "points": []})
+        series_by_path[sid]["points"].append(point)
+
     for r in records:
         pid = r["path_id"]
         ts  = r["timestamp_utc"]
         val = None
+        outage = _outage_reason(r) if gaps else None
 
         if metric == "latency":
             val = measured_rtt(r.get("latency"))
@@ -808,25 +842,32 @@ def api_timeseries(metric: str):
             bidir_entries = [t for t in _throughput_entries(r) if t.get("direction") == "bidir"]
             tx_vals = [t["tx_mbps"] for t in bidir_entries if t.get("tx_mbps") is not None]
             rx_vals = [t["rx_mbps"] for t in bidir_entries if t.get("rx_mbps") is not None]
-            if tx_vals:
-                tx_pid = f"{pid}_tx"
-                series_by_path.setdefault(tx_pid, {"path_id": tx_pid, "label": f"{r['path_label']} TX", "points": []})
-                series_by_path[tx_pid]["points"].append({"ts": ts, "value": max(tx_vals)})
-            if rx_vals:
-                rx_pid = f"{pid}_rx"
-                series_by_path.setdefault(rx_pid, {"path_id": rx_pid, "label": f"{r['path_label']} RX", "points": []})
-                series_by_path[rx_pid]["points"].append({"ts": ts, "value": max(rx_vals)})
+            for suffix, vals in (("tx", tx_vals), ("rx", rx_vals)):
+                if vals:
+                    point = {"ts": ts, "value": max(vals)}
+                elif outage:
+                    point = {"ts": ts, "value": None, "outage": outage}
+                else:
+                    continue
+                add_point(f"{pid}_{suffix}", f"{r['path_label']} {suffix.upper()}", point)
             continue
         elif metric == "jitter"      and r.get("jitter"):
             val = r["jitter"]["jitter_ms"]
-        elif metric == "loss"        and r.get("latency"):
-            val = r["latency"]["packet_loss_pct"]
+        elif metric == "loss":
+            if outage:
+                val = 100.0
+            elif r.get("latency"):
+                val = r["latency"]["packet_loss_pct"]
         elif metric == "bufferbloat" and r.get("latency_under_load"):
             val = r["latency_under_load"]["delta_ms"]
 
         if val is not None:
-            series_by_path.setdefault(pid, {"path_id": pid, "label": r["path_label"], "points": []})
-            series_by_path[pid]["points"].append({"ts": ts, "value": val})
+            point = {"ts": ts, "value": val}
+            if outage:
+                point["outage"] = outage
+            add_point(pid, r["path_label"], point)
+        elif outage:
+            add_point(pid, r["path_label"], {"ts": ts, "value": None, "outage": outage})
 
     return jsonify(list(series_by_path.values()))
 
