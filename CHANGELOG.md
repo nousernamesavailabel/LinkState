@@ -10,6 +10,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [2.3.8] - 2026-12-02
+
+### Fixed
+- **Outages were close to invisible on the dashboard charts.** A run that lost every ping, or that failed outright (for example when the controller couldn't resolve the destination), was left off the latency chart, and the line was drawn straight across the gap. A five-hour outage looked like a quiet stretch at normal latency. Now the line breaks at each outage, and every per-path chart shades outage periods red.
+- **A run with 100% packet loss showed as passed.** It now counts as failed in the results table, path badges, Status column and summary counts.
+- **The 3d and 7d charts showed the wrong data.** Points were placed by time of day only, so runs from different days at the same time overwrote each other. The charts now use a real time axis that spans the whole selected window.
+
+### Added
+- A packet loss chart in the per-path view, also included in the executive summary export. Runs that failed outright are plotted at 100%, and hovering over a point shows why the run measured nothing.
+- The overview's Loss column turns red, with a ⚠, when any run in the selected window lost every probe. Its tooltip gives the number of those runs. The latency sparklines break and shade at outages too.
+
+---
+
 ## [2.3.7] - 2026-11-29
 
 ### Security
